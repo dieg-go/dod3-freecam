@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.20)
+project(dod3_freecam LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Static MinHook
+add_library(minhook STATIC
+    third_party/minhook/src/buffer.c
+    third_party/minhook/src/hook.c
+    third_party/minhook/src/trampoline.c
+    third_party/minhook/src/hde/hde64.c
+)
+target_include_directories(minhook PUBLIC third_party/minhook/include)
+
+# Main ASI mod (dod3_freecam.asi)
+add_library(dod3_freecam SHARED
+    src/dllmain.cpp
+    src/log.cpp
+    src/config.cpp
+    src/ue3.cpp
+    src/input.cpp
+    src/freecam.cpp
+)
+target_include_directories(dod3_freecam PRIVATE src)
+target_link_libraries(dod3_freecam PRIVATE minhook user32 xinput9_1_0)
+target_compile_definitions(dod3_freecam PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+set_target_properties(dod3_freecam PROPERTIES
+    OUTPUT_NAME "dod3_freecam"
+    SUFFIX ".asi"
+    PREFIX ""
+)

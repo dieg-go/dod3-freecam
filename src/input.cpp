@@ -1,0 +1,311 @@
+#include "input.h"
+#include "log.h"
+#include <windows.h>
+#include <xinput.h>
+#include <MinHook.h>
+#include <atomic>
+#include <mutex>
+
+namespace dod3 {
+
+namespace {
+
+std::atomic<bool> g_blocking{ false };
+std::atomic<int> g_mouse_dx{ 0 };
+std::atomic<int> g_mouse_dy{ 0 };
+std::atomic<int> g_wheel_delta{ 0 };
+
+std::mutex g_pad_mu;
+PadSnapshot g_pad{};
+
+HWND g_game_hwnd = nullptr;
+WNDPROC g_orig_wndproc = nullptr;
+bool g_raw_mouse_registered = false;
+
+using FnXInputGetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+using FnGetAsyncKeyState = SHORT(WINAPI*)(int);
+using FnGetKeyState = SHORT(WINAPI*)(int);
+
+FnXInputGetState g_orig_xinput_get_state = nullptr;
+FnGetAsyncKeyState g_orig_get_async_key_state = nullptr;
+FnGetKeyState g_orig_get_key_state = nullptr;
+
+void* g_xinput_target = nullptr;
+void* g_get_async_key_state_target = nullptr;
+void* g_get_key_state_target = nullptr;
+
+float norm_stick(SHORT v)
+{
+    if (v >= 0) return (float)v / 32767.0f;
+    return (float)v / 32768.0f;
+}
+
+DWORD WINAPI hook_xinput_get_state(DWORD user_idx, XINPUT_STATE* state)
+{
+    const DWORD rc = g_orig_xinput_get_state(user_idx, state);
+    if (rc == ERROR_SUCCESS && state && user_idx == 0) {
+        PadSnapshot snap{};
+        snap.buttons = state->Gamepad.wButtons;
+        snap.lx = norm_stick(state->Gamepad.sThumbLX);
+        snap.ly = norm_stick(state->Gamepad.sThumbLY);
+        snap.rx = norm_stick(state->Gamepad.sThumbRX);
+        snap.ry = -norm_stick(state->Gamepad.sThumbRY);  // down = positive, like mouse Y
+        snap.lt = (float)state->Gamepad.bLeftTrigger / 255.0f;
+        snap.rt = (float)state->Gamepad.bRightTrigger / 255.0f;
+        {
+            std::lock_guard<std::mutex> lk(g_pad_mu);
+            g_pad = snap;
+        }
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            memset(&state->Gamepad, 0, sizeof(state->Gamepad));
+        }
+    }
+    return rc;
+}
+
+SHORT WINAPI hook_get_async_key_state(int vkey)
+{
+    if (g_blocking.load(std::memory_order_relaxed)) return 0;
+    return g_orig_get_async_key_state(vkey);
+}
+
+SHORT WINAPI hook_get_key_state(int vkey)
+{
+    if (g_blocking.load(std::memory_order_relaxed)) return 0;
+    return g_orig_get_key_state(vkey);
+}
+
+LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_INPUT) {
+        UINT sz = 0;
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER)) == 0 &&
+            sz > 0 && sz <= 256) {
+            uint8_t buf[256];
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+                const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                if (raw->header.dwType == RIM_TYPEMOUSE) {
+                    if ((raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                        g_mouse_dx.fetch_add((int)raw->data.mouse.lLastX, std::memory_order_relaxed);
+                        g_mouse_dy.fetch_add((int)raw->data.mouse.lLastY, std::memory_order_relaxed);
+                    }
+                    if (raw->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) {
+                        const SHORT wd = static_cast<SHORT>(raw->data.mouse.usButtonData);
+                        g_wheel_delta.fetch_add((int)(wd / WHEEL_DELTA), std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            return 0;
+        }
+    }
+
+    if (msg == WM_MOUSEWHEEL) {
+        const SHORT wd = GET_WHEEL_DELTA_WPARAM(wp);
+        if (!g_raw_mouse_registered) {
+            g_wheel_delta.fetch_add((int)(wd / WHEEL_DELTA), std::memory_order_relaxed);
+        }
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            return 0;
+        }
+    }
+
+    if (g_blocking.load(std::memory_order_relaxed)) {
+        switch (msg) {
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+        case WM_CHAR:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+        case WM_MOUSEMOVE:
+            return 0;
+        default:
+            break;
+        }
+    }
+
+    return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+}
+
+struct FindWinCtx {
+    DWORD pid;
+    HWND best;
+};
+
+BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lp)
+{
+    auto* ctx = reinterpret_cast<FindWinCtx*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    RECT rc{};
+    if (!GetClientRect(hwnd, &rc) || (rc.right - rc.left) < 320 || (rc.bottom - rc.top) < 200) return TRUE;
+    ctx->best = hwnd;
+    return FALSE;
+}
+
+}  // namespace
+
+bool input_init()
+{
+    // Hook XInputGetState from XINPUT1_3.dll (used directly by Sqex03Game.exe)
+    HMODULE xinput_mod = GetModuleHandleW(L"XINPUT1_3.dll");
+    if (!xinput_mod) xinput_mod = LoadLibraryW(L"XINPUT1_3.dll");
+    if (xinput_mod) {
+        g_xinput_target = reinterpret_cast<void*>(GetProcAddress(xinput_mod, "XInputGetState"));
+        if (g_xinput_target &&
+            MH_CreateHook(g_xinput_target, reinterpret_cast<void*>(&hook_xinput_get_state),
+                          reinterpret_cast<void**>(&g_orig_xinput_get_state)) == MH_OK &&
+            MH_EnableHook(g_xinput_target) == MH_OK) {
+            log_printf("[input] Hooked XINPUT1_3!XInputGetState");
+        }
+    }
+
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        g_get_async_key_state_target = reinterpret_cast<void*>(GetProcAddress(user32, "GetAsyncKeyState"));
+        if (g_get_async_key_state_target &&
+            MH_CreateHook(g_get_async_key_state_target, reinterpret_cast<void*>(&hook_get_async_key_state),
+                          reinterpret_cast<void**>(&g_orig_get_async_key_state)) == MH_OK &&
+            MH_EnableHook(g_get_async_key_state_target) == MH_OK) {
+            log_printf("[input] Hooked user32!GetAsyncKeyState");
+        }
+
+        g_get_key_state_target = reinterpret_cast<void*>(GetProcAddress(user32, "GetKeyState"));
+        if (g_get_key_state_target &&
+            MH_CreateHook(g_get_key_state_target, reinterpret_cast<void*>(&hook_get_key_state),
+                          reinterpret_cast<void**>(&g_orig_get_key_state)) == MH_OK &&
+            MH_EnableHook(g_get_key_state_target) == MH_OK) {
+            log_printf("[input] Hooked user32!GetKeyState");
+        }
+    }
+
+    input_poll_window();
+    return true;
+}
+
+void input_shutdown()
+{
+    g_blocking.store(false);
+    if (g_game_hwnd && g_orig_wndproc && IsWindow(g_game_hwnd)) {
+        SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+    }
+    g_game_hwnd = nullptr;
+    g_orig_wndproc = nullptr;
+
+    if (g_xinput_target) MH_DisableHook(g_xinput_target);
+    if (g_get_async_key_state_target) MH_DisableHook(g_get_async_key_state_target);
+    if (g_get_key_state_target) MH_DisableHook(g_get_key_state_target);
+}
+
+void input_poll_window()
+{
+    if (g_game_hwnd && IsWindow(g_game_hwnd)) return;
+
+    FindWinCtx ctx{ GetCurrentProcessId(), nullptr };
+    EnumWindows(enum_windows_cb, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.best) return;
+
+    g_game_hwnd = ctx.best;
+    g_orig_wndproc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hook_wndproc)));
+    log_printf("[input] Subclassed game HWND=%p", g_game_hwnd);
+
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;  // Generic Desktop
+    rid.usUsage = 0x02;      // Mouse
+    rid.dwFlags = 0;
+    rid.hwndTarget = g_game_hwnd;
+    if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+        g_raw_mouse_registered = true;
+        log_printf("[input] Registered RawInput mouse on game HWND");
+    }
+}
+
+bool input_is_focused()
+{
+    if (!g_game_hwnd) return true;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == GetCurrentProcessId();
+}
+
+bool input_key_down(int vk)
+{
+    if (vk <= 0) return false;
+    const SHORT st = g_orig_get_async_key_state ? g_orig_get_async_key_state(vk) : GetAsyncKeyState(vk);
+    return (st & 0x8000) != 0;
+}
+
+void input_take_mouse_delta(int* out_dx, int* out_dy)
+{
+    if (out_dx) *out_dx = g_mouse_dx.exchange(0, std::memory_order_relaxed);
+    if (out_dy) *out_dy = g_mouse_dy.exchange(0, std::memory_order_relaxed);
+}
+
+int input_take_wheel_delta()
+{
+    return g_wheel_delta.exchange(0, std::memory_order_relaxed);
+}
+
+PadSnapshot input_get_pad()
+{
+    // If the game hasn't polled XInput recently (e.g. menu), poll directly as fallback
+    if (g_orig_xinput_get_state) {
+        XINPUT_STATE st{};
+        if (g_orig_xinput_get_state(0, &st) == ERROR_SUCCESS) {
+            PadSnapshot snap{};
+            snap.buttons = st.Gamepad.wButtons;
+            snap.lx = norm_stick(st.Gamepad.sThumbLX);
+            snap.ly = norm_stick(st.Gamepad.sThumbLY);
+            snap.rx = norm_stick(st.Gamepad.sThumbRX);
+            snap.ry = -norm_stick(st.Gamepad.sThumbRY);
+            snap.lt = (float)st.Gamepad.bLeftTrigger / 255.0f;
+            snap.rt = (float)st.Gamepad.bRightTrigger / 255.0f;
+            std::lock_guard<std::mutex> lk(g_pad_mu);
+            g_pad = snap;
+            return snap;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_pad_mu);
+    return g_pad;
+}
+
+void input_set_blocking(bool block)
+{
+    const bool prev = g_blocking.exchange(block, std::memory_order_relaxed);
+    if (block && !prev) {
+        // Drain stale deltas when entering Free Cam
+        g_mouse_dx.store(0, std::memory_order_relaxed);
+        g_mouse_dy.store(0, std::memory_order_relaxed);
+        g_wheel_delta.store(0, std::memory_order_relaxed);
+        // Clip cursor to game window so mouse look never hits screen edge
+        if (g_game_hwnd && IsWindow(g_game_hwnd)) {
+            RECT rc{};
+            if (GetClientRect(g_game_hwnd, &rc)) {
+                POINT tl{ rc.left, rc.top };
+                POINT br{ rc.right, rc.bottom };
+                ClientToScreen(g_game_hwnd, &tl);
+                ClientToScreen(g_game_hwnd, &br);
+                RECT clip{ tl.x, tl.y, br.x, br.y };
+                ClipCursor(&clip);
+            }
+        }
+    } else if (!block && prev) {
+        ClipCursor(nullptr);
+    }
+}
+
+}  // namespace dod3

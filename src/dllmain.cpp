@@ -52,7 +52,7 @@ DWORD WINAPI init_thread(LPVOID)
 
 }  // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpvReserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hinst;
@@ -60,6 +60,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
         HANDLE t = CreateThread(nullptr, 0, init_thread, nullptr, 0, nullptr);
         if (t) CloseHandle(t);
     } else if (reason == DLL_PROCESS_DETACH) {
+        // Skip teardown when the process is terminating (lpvReserved != nullptr):
+        // other threads may already be gone while holding CRT/mutex locks, and
+        // MinHook/WndProc cleanup under the loader lock can deadlock or crash.
+        if (lpvReserved != nullptr) return TRUE;
         dod3::freecam_shutdown();
         dod3::ue3_shutdown();
         dod3::input_shutdown();

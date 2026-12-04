@@ -113,8 +113,59 @@ bool register_raw_mouse()
     return false;
 }
 
+void drain_mouse_deltas()
+{
+    g_mouse_dx.store(0, std::memory_order_relaxed);
+    g_mouse_dy.store(0, std::memory_order_relaxed);
+    g_wheel_delta.store(0, std::memory_order_relaxed);
+}
+
+void apply_cursor_capture()
+{
+    drain_mouse_deltas();
+    if (!g_game_hwnd || !IsWindow(g_game_hwnd) || IsIconic(g_game_hwnd)) return;
+
+    RECT rc{};
+    if (GetClientRect(g_game_hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        POINT tl{ rc.left, rc.top };
+        POINT br{ rc.right, rc.bottom };
+        ClientToScreen(g_game_hwnd, &tl);
+        ClientToScreen(g_game_hwnd, &br);
+        RECT clip{ tl.x, tl.y, br.x, br.y };
+        ClipCursor(&clip);
+    }
+    if (get_window_center(&g_cursor_center)) {
+        g_cursor_centered = true;
+        if (g_orig_set_cursor_pos) g_orig_set_cursor_pos(g_cursor_center.x, g_cursor_center.y);
+        else SetCursorPos(g_cursor_center.x, g_cursor_center.y);
+    }
+}
+
+void release_cursor_capture()
+{
+    g_cursor_centered = false;
+    ClipCursor(nullptr);
+    drain_mouse_deltas();
+}
+
 LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATEAPP && wp == FALSE)) {
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            release_cursor_capture();
+        }
+        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+    }
+
+    if (msg == WM_SETFOCUS || (msg == WM_ACTIVATEAPP && wp != FALSE) || msg == WM_EXITSIZEMOVE) {
+        const LRESULT res = CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+        if (g_blocking.load(std::memory_order_relaxed) && input_is_focused()) {
+            register_raw_mouse();
+            apply_cursor_capture();
+        }
+        return res;
+    }
+
     if (msg == WM_INPUT) {
         UINT sz = 0;
         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER)) == 0 &&
@@ -248,7 +299,7 @@ bool input_init()
 void input_shutdown()
 {
     g_blocking.store(false);
-    g_cursor_centered = false;
+    release_cursor_capture();
     if (g_game_hwnd && g_orig_wndproc && IsWindow(g_game_hwnd)) {
         SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
     }
@@ -362,31 +413,14 @@ void input_set_blocking(bool block)
         g_raw_mouse_seen.store(false, std::memory_order_relaxed);
         register_raw_mouse();
 
-        // Drain stale deltas when entering Free Cam
-        g_mouse_dx.store(0, std::memory_order_relaxed);
-        g_mouse_dy.store(0, std::memory_order_relaxed);
-        g_wheel_delta.store(0, std::memory_order_relaxed);
-
-        // Clip cursor to game window and center it for fallback delta tracking
-        if (g_game_hwnd && IsWindow(g_game_hwnd)) {
-            RECT rc{};
-            if (GetClientRect(g_game_hwnd, &rc)) {
-                POINT tl{ rc.left, rc.top };
-                POINT br{ rc.right, rc.bottom };
-                ClientToScreen(g_game_hwnd, &tl);
-                ClientToScreen(g_game_hwnd, &br);
-                RECT clip{ tl.x, tl.y, br.x, br.y };
-                ClipCursor(&clip);
-            }
-            if (get_window_center(&g_cursor_center)) {
-                g_cursor_centered = true;
-                if (g_orig_set_cursor_pos) g_orig_set_cursor_pos(g_cursor_center.x, g_cursor_center.y);
-                else SetCursorPos(g_cursor_center.x, g_cursor_center.y);
-            }
+        // Drain stale deltas and clip/center cursor if the game window is focused
+        if (input_is_focused()) {
+            apply_cursor_capture();
+        } else {
+            drain_mouse_deltas();
         }
     } else if (!block && prev) {
-        g_cursor_centered = false;
-        ClipCursor(nullptr);
+        release_cursor_capture();
     }
 }
 

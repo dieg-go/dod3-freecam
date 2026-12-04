@@ -61,6 +61,11 @@ uint32_t g_wi_players_only_pending_mask = 0;
 int g_wi_pauser_off = -1;
 int g_actor_location_off = -1;
 int g_actor_custom_time_dilation_off = -1;
+int g_actor_world_info_off = -1;
+
+void* g_cls_world_info = nullptr;
+void* g_cached_world_info = nullptr;
+void* g_cached_world_info_cls = nullptr;
 
 // FTViewTarget / FCameraCacheEntry / Camera / PlayerController layout (verified via reflection)
 int g_vt_target_off = 0x00;
@@ -604,6 +609,7 @@ void run_reflection_discovery_impl()
                    g_objects->Count, g_names->Count, cls_object, cls_actor, cls_world_info);
         return;
     }
+    g_cls_world_info = cls_world_info;
 
     // 1. Discover UStruct::SuperField by locating cls_object inside cls_actor
     for (int off = 0x60; off <= 0xC0; off += 4) {
@@ -692,6 +698,9 @@ void run_reflection_discovery_impl()
     if (void* p = find_property_in_struct(cls_actor, "CustomTimeDilation")) {
         g_actor_custom_time_dilation_off = get_prop_offset(p);
     }
+    if (void* p = find_property_in_struct(cls_actor, "WorldInfo")) {
+        g_actor_world_info_off = get_prop_offset(p);
+    }
 
     // Verify FTViewTarget, FCameraCacheEntry, Camera, and PlayerController layouts via reflection
     if (void* st_vt = find_struct_by_name("TViewTarget")) {
@@ -771,8 +780,8 @@ void run_reflection_discovery_impl()
     log_printf("[ue3] WorldInfo: bPlayersOnly=+0x%X (0x%08X), Pending=+0x%X (0x%08X), Pauser=+0x%X",
                g_wi_players_only_off, g_wi_players_only_mask, g_wi_players_only_pending_off,
                g_wi_players_only_pending_mask, g_wi_pauser_off);
-    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X | PC::PlayerCamera=+0x%X PC::PRI=+0x%X PC::myHUD=+0x%X Player::Actor=+0x%X",
-               g_actor_location_off, g_actor_custom_time_dilation_off, g_pc_camera_off, g_pc_pri_off, g_pc_my_hud_off, g_player_actor_off);
+    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X WorldInfo=+0x%X | PC::PlayerCamera=+0x%X PC::PRI=+0x%X PC::myHUD=+0x%X Player::Actor=+0x%X",
+               g_actor_location_off, g_actor_custom_time_dilation_off, g_actor_world_info_off, g_pc_camera_off, g_pc_pri_off, g_pc_my_hud_off, g_player_actor_off);
     log_printf("[ue3] HUD: bShowHUD=+0x%X (0x%08X)", g_hud_show_hud_off, g_hud_show_hud_mask);
     log_printf("[ue3] Camera: CameraCache=+0x%X (POV=+0x%X) ViewTarget=+0x%X (Target=+0x%X POV=+0x%X)",
                g_cam_cache_off, g_cam_cache_pov_off, g_cam_vt_off, g_vt_target_off, g_vt_pov_off);
@@ -805,34 +814,70 @@ void ensure_reflection_ready()
     }
 }
 
-void* find_live_world_info()
-{
-    if (!g_objects || !ptr_plausible(g_objects->Data)) return nullptr;
-    char cls_buf[64];
-    void* active_world = (g_world_ptr && ptr_plausible(*g_world_ptr)) ? *g_world_ptr : nullptr;
-    void* fallback = nullptr;
-    for (int32_t i = g_objects->Count - 1; i >= 0; i--) {
-        void* obj = g_objects->Data[i];
-        if (!ptr_plausible(obj)) continue;
-        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
-        void* cls = get_obj_class(obj);
-        if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
-        if (strcmp(cls_buf, "WorldInfo") != 0) continue;
-        if (active_world) {
-            void* outer = get_obj_outer(obj);  // PersistentLevel
-            if (outer && get_obj_outer(outer) == active_world) return obj;
-        }
-        if (!fallback) fallback = obj;
-    }
-    return fallback;
-}
-
 bool is_valid_uobject(const void* obj)
 {
     if (!ptr_plausible(obj) || !g_objects || !ptr_plausible(g_objects->Data)) return false;
     int32_t idx = -1;
     memcpy(&idx, reinterpret_cast<const uint8_t*>(obj) + kUObjInternalIndex, 4);
     return idx >= 0 && idx < g_objects->Count && g_objects->Data[idx] == obj;
+}
+
+void* find_live_world_info()
+{
+    if (!g_objects || !ptr_plausible(g_objects->Data)) return nullptr;
+    void* active_world = (g_world_ptr && ptr_plausible(*g_world_ptr)) ? *g_world_ptr : nullptr;
+
+    auto matches_active_world = [active_world](const void* wi) -> bool {
+        if (!active_world) return true;
+        void* outer = get_obj_outer(wi);  // PersistentLevel
+        return outer && get_obj_outer(outer) == active_world;
+    };
+
+    // Fast path 1: cached WorldInfo still live, same class, and belongs to active GWorld
+    if (g_cached_world_info && is_valid_uobject(g_cached_world_info) &&
+        !(get_obj_flags(g_cached_world_info) & kRF_ClassDefaultObject) &&
+        get_obj_class(g_cached_world_info) == g_cached_world_info_cls &&
+        matches_active_world(g_cached_world_info)) {
+        return g_cached_world_info;
+    }
+
+    // Fast path 2: read AActor::WorldInfo directly from the active PlayerController
+    if (g_actor_world_info_off >= 0 && is_valid_uobject(g_last_pc)) {
+        void* wi = nullptr;
+        memcpy(&wi, reinterpret_cast<const uint8_t*>(g_last_pc) + g_actor_world_info_off, sizeof(wi));
+        if (is_valid_uobject(wi) && !(get_obj_flags(wi) & kRF_ClassDefaultObject) && matches_active_world(wi)) {
+            g_cached_world_info = wi;
+            g_cached_world_info_cls = get_obj_class(wi);
+            return wi;
+        }
+    }
+
+    // Fallback: scan GObjObjects once per level transition and cache the result
+    char cls_buf[64];
+    void* fallback = nullptr;
+    for (int32_t i = g_objects->Count - 1; i >= 0; i--) {
+        void* obj = g_objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
+        void* cls = get_obj_class(obj);
+        if (!cls) continue;
+        if (g_cls_world_info) {
+            if (cls != g_cls_world_info) continue;
+        } else {
+            if (!get_obj_name(cls, cls_buf, sizeof(cls_buf)) || strcmp(cls_buf, "WorldInfo") != 0) continue;
+        }
+        if (active_world && matches_active_world(obj)) {
+            g_cached_world_info = obj;
+            g_cached_world_info_cls = cls;
+            return obj;
+        }
+        if (!fallback) fallback = obj;
+    }
+    if (fallback) {
+        g_cached_world_info = fallback;
+        g_cached_world_info_cls = get_obj_class(fallback);
+    }
+    return fallback;
 }
 
 bool is_game_paused()
@@ -1289,6 +1334,8 @@ void ue3_shutdown()
 {
     restore_hidden_hud();
     ue3_set_world_frozen(false, nullptr);
+    g_cached_world_info = nullptr;
+    g_cached_world_info_cls = nullptr;
     if (g_calc_scene_view_addr) MH_DisableHook(g_calc_scene_view_addr);
     if (g_world_tick_addr) MH_DisableHook(g_world_tick_addr);
     if (g_is_draw_hud_addr) MH_DisableHook(g_is_draw_hud_addr);

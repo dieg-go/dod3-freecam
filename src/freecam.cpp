@@ -147,9 +147,18 @@ void set_active(bool on)
     if (on) {
         g_active.store(true, std::memory_order_relaxed);
         input_set_blocking(true);
-        log_printf("[freecam] ON: (%.1f, %.1f, %.1f) pitch=%+.1f yaw=%+.1f roll=%+.1f fov=%.1f speed=%.0f",
+        if (g_cfg.start_frozen && !g_frozen) {
+            if (ue3_set_world_frozen(true, g_pawn)) {
+                g_frozen = true;
+            }
+        }
+        if (g_cfg.start_hide_hud) {
+            g_hud_hidden.store(true, std::memory_order_relaxed);
+        }
+        log_printf("[freecam] ON: (%.1f, %.1f, %.1f) pitch=%+.1f yaw=%+.1f roll=%+.1f fov=%.1f speed=%.0f freeze=%d hud=%d",
                    (double)g_loc[0], (double)g_loc[1], (double)g_loc[2], (double)g_pitch, (double)g_yaw,
-                   (double)g_roll, (double)g_fov, (double)g_speed);
+                   (double)g_roll, (double)g_fov, (double)g_speed, g_frozen ? 1 : 0,
+                   g_hud_hidden.load(std::memory_order_relaxed) ? 0 : 1);
     } else {
         if (g_frozen) {
             ue3_set_world_frozen(false, g_pawn);

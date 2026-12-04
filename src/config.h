@@ -29,6 +29,8 @@ struct FreeCamConfig {
     bool mouse_look = true;
     bool world_up = false;
     bool log_view = false;
+    bool start_frozen = true;
+    bool start_hide_hud = true;
 
     float speed = 600.0f;
     float sens = 1.0f;

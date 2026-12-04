@@ -70,6 +70,9 @@ int g_cam_cache_pov_off = 0x04; // FCameraCacheEntry::POV (float TimeStamp + FTP
 int g_cam_vt_off = -1;          // ACamera::ViewTarget (FTViewTarget)
 int g_pc_camera_off = -1;       // APlayerController::PlayerCamera (ACamera*)
 int g_pc_pri_off = -1;          // AController::PlayerReplicationInfo (APlayerReplicationInfo*)
+int g_pc_my_hud_off = -1;       // APlayerController::myHUD (AHUD*)
+int g_hud_show_hud_off = -1;    // AHUD::bShowHUD
+uint32_t g_hud_show_hud_mask = 0;
 int g_player_actor_off = 0x68;  // UPlayer::Actor (APlayerController*, verified via reflection)
 
 bool g_seen_update_camera = false;
@@ -79,6 +82,7 @@ int32_t g_fname_update_camera = -1;
 int32_t g_fname_player_tick = -1;
 int32_t g_fname_get_fov_angle = -1;
 int32_t g_fname_get_player_view_point = -1;
+int32_t g_fname_post_render = -1;
 ULONGLONG g_next_reflect_try_ms = 0;
 int g_reflect_attempts = 0;
 
@@ -89,6 +93,7 @@ std::atomic<bool> g_mod_set_pauser{ false };
 bool g_mod_paused_audio = false;
 void* g_paused_world_info = nullptr;
 void* g_last_pc = nullptr;
+void* g_last_hud = nullptr;
 
 PovCallback g_pov_cb = nullptr;
 HudHiddenCallback g_hud_cb = nullptr;
@@ -105,6 +110,10 @@ void* g_frozen_pawn = nullptr;
 float g_saved_pawn_dilation = 1.0f;
 bool g_has_saved_dilation = false;
 void* g_frozen_world_info = nullptr;
+
+// Saved AHUD::bShowHUD state while hidden via F7
+void* g_hidden_hud = nullptr;
+bool g_saved_show_hud = true;
 
 // Original hooked functions
 using FnProcessEvent = void(__fastcall*)(void* obj, void* func, void* parms, void* result);
@@ -699,6 +708,13 @@ void run_reflection_discovery_impl()
     if (void* cls_pc = find_class_by_name("PlayerController")) {
         if (void* p = find_property_in_struct(cls_pc, "PlayerCamera")) g_pc_camera_off = get_prop_offset(p);
         if (void* p = find_property_in_struct(cls_pc, "PlayerReplicationInfo")) g_pc_pri_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_pc, "myHUD")) g_pc_my_hud_off = get_prop_offset(p);
+    }
+    if (void* cls_hud = find_class_by_name("HUD")) {
+        if (void* p = find_property_in_struct(cls_hud, "bShowHUD")) {
+            g_hud_show_hud_off = get_prop_offset(p);
+            g_hud_show_hud_mask = get_bool_bitmask(p);
+        }
     }
     if (void* cls_player = find_class_by_name("Player")) {
         if (void* p = find_property_in_struct(cls_player, "Actor")) {
@@ -748,18 +764,21 @@ void run_reflection_discovery_impl()
     g_fname_player_tick = find_fname_index("PlayerTick");
     g_fname_get_fov_angle = find_fname_index("GetFOVAngle");
     g_fname_get_player_view_point = find_fname_index("GetPlayerViewPoint");
+    g_fname_post_render = find_fname_index("PostRender");
 
     log_printf("[ue3] Reflection ready: Super=+0x%X Children=+0x%X PropOff=+0x%X BitMask=+0x%X",
                g_struct_super_offset, g_struct_children_offset, g_prop_offset_offset, g_bool_bitmask_offset);
     log_printf("[ue3] WorldInfo: bPlayersOnly=+0x%X (0x%08X), Pending=+0x%X (0x%08X), Pauser=+0x%X",
                g_wi_players_only_off, g_wi_players_only_mask, g_wi_players_only_pending_off,
                g_wi_players_only_pending_mask, g_wi_pauser_off);
-    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X | PC::PlayerCamera=+0x%X PC::PRI=+0x%X Player::Actor=+0x%X",
-               g_actor_location_off, g_actor_custom_time_dilation_off, g_pc_camera_off, g_pc_pri_off, g_player_actor_off);
+    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X | PC::PlayerCamera=+0x%X PC::PRI=+0x%X PC::myHUD=+0x%X Player::Actor=+0x%X",
+               g_actor_location_off, g_actor_custom_time_dilation_off, g_pc_camera_off, g_pc_pri_off, g_pc_my_hud_off, g_player_actor_off);
+    log_printf("[ue3] HUD: bShowHUD=+0x%X (0x%08X)", g_hud_show_hud_off, g_hud_show_hud_mask);
     log_printf("[ue3] Camera: CameraCache=+0x%X (POV=+0x%X) ViewTarget=+0x%X (Target=+0x%X POV=+0x%X)",
                g_cam_cache_off, g_cam_cache_pov_off, g_cam_vt_off, g_vt_target_off, g_vt_pov_off);
-    log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d",
-               g_fname_update_camera, g_fname_player_tick, g_fname_get_fov_angle, g_fname_get_player_view_point);
+    log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d PostRender=%d",
+               g_fname_update_camera, g_fname_player_tick, g_fname_get_fov_angle, g_fname_get_player_view_point,
+               g_fname_post_render);
 
     g_reflection_ready.store(true, std::memory_order_release);
 }
@@ -940,6 +959,60 @@ void set_headless_pause(bool on)
     }
 }
 
+void* find_live_hud()
+{
+    if (g_pc_my_hud_off >= 0 && is_valid_uobject(g_last_pc)) {
+        void* hud = nullptr;
+        memcpy(&hud, reinterpret_cast<const uint8_t*>(g_last_pc) + g_pc_my_hud_off, sizeof(hud));
+        if (is_valid_uobject(hud)) return hud;
+    }
+    if (!g_objects || !ptr_plausible(g_objects->Data)) return nullptr;
+    char cls_buf[64];
+    for (int32_t i = g_objects->Count - 1; i >= 0; i--) {
+        void* obj = g_objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
+        void* cls = get_obj_class(obj);
+        if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
+        if (strcmp(cls_buf, "Sqex03GameHUD") == 0 || strcmp(cls_buf, "HUD") == 0) return obj;
+    }
+    return nullptr;
+}
+
+void restore_hidden_hud()
+{
+    if (!g_hidden_hud) return;
+    if (g_hud_show_hud_off >= 0 && g_hud_show_hud_mask != 0 && is_valid_uobject(g_hidden_hud)) {
+        auto* flags = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(g_hidden_hud) + g_hud_show_hud_off);
+        if (g_saved_show_hud) *flags |= g_hud_show_hud_mask;
+        else *flags &= ~g_hud_show_hud_mask;
+        log_printf("[ue3] HUD bShowHUD restored to %d (HUD=%p)", g_saved_show_hud ? 1 : 0, g_hidden_hud);
+    }
+    g_hidden_hud = nullptr;
+}
+
+void sync_hud_visibility()
+{
+    if (!g_reflection_ready.load(std::memory_order_acquire) || g_hud_show_hud_off < 0 || g_hud_show_hud_mask == 0) {
+        return;
+    }
+    const bool want_hide = g_hud_cb && g_hud_cb() && !is_game_paused();
+    if (want_hide) {
+        void* hud = find_live_hud();
+        if (!is_valid_uobject(hud)) return;
+        auto* flags = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(hud) + g_hud_show_hud_off);
+        if (g_hidden_hud != hud) {
+            restore_hidden_hud();
+            g_saved_show_hud = ((*flags & g_hud_show_hud_mask) != 0);
+            g_hidden_hud = hud;
+            log_printf("[ue3] HUD bShowHUD=0 (HUD=%p, prev=%d)", hud, g_saved_show_hud ? 1 : 0);
+        }
+        *flags &= ~g_hud_show_hud_mask;
+    } else if (g_hidden_hud) {
+        restore_hidden_hud();
+    }
+}
+
 void apply_camera_pov_override(void* camera, const char* source_event)
 {
     if (!g_pov_cb || !ptr_plausible(camera) || g_cam_cache_off < 0) return;
@@ -977,6 +1050,7 @@ void apply_camera_pov_override(void* camera, const char* source_event)
             memcpy(cbytes + g_cam_vt_off + g_vt_pov_off, &pov, sizeof(pov));
         }
     }
+    sync_hud_visibility();
 }
 
 void __fastcall hook_world_tick(void* world, int32_t tick_type, float delta_seconds)
@@ -1005,7 +1079,14 @@ void* __fastcall hook_calc_scene_view(void* local_player, void* view_family, flo
     // Resolve PlayerController -> PlayerCamera -> ViewTarget for is_gameplay / pawn detection
     void* actor = nullptr;
     memcpy(&actor, reinterpret_cast<const uint8_t*>(local_player) + g_player_actor_off, sizeof(actor));
-    if (ptr_plausible(actor)) g_last_pc = actor;
+    if (ptr_plausible(actor)) {
+        g_last_pc = actor;
+        if (g_pc_my_hud_off >= 0) {
+            void* hud = nullptr;
+            memcpy(&hud, reinterpret_cast<const uint8_t*>(actor) + g_pc_my_hud_off, sizeof(hud));
+            if (ptr_plausible(hud)) g_last_hud = hud;
+        }
+    }
 
     void* cam = nullptr;
     if (ptr_plausible(actor) && g_pc_camera_off >= 0) {
@@ -1045,6 +1126,7 @@ void* __fastcall hook_calc_scene_view(void* local_player, void* view_family, flo
     }
 
     const bool override_now = g_pov_cb(is_gameplay, is_gameplay ? target : nullptr, &pov);
+    sync_hud_visibility();
     if (override_now) {
         g_csv_override_pov = pov;
         g_csv_override_active = true;
@@ -1059,7 +1141,29 @@ void* __fastcall hook_calc_scene_view(void* local_player, void* view_family, flo
 
 void __fastcall hook_process_event(void* obj, void* func, void* parms, void* result)
 {
+    // During World Freeze, temporarily mask our headless WorldInfo::Pauser while HUD::PostRender
+    // runs so Drakengard 3 doesn't force-hide the battle HUD, leaving visibility controlled by F7 (bShowHUD).
+    void** pauser_slot = nullptr;
+    void* saved_pauser = nullptr;
+    if (g_mod_set_pauser.load(std::memory_order_relaxed) && g_wi_pauser_off >= 0 && g_fname_post_render >= 0 && obj &&
+        func && obj == g_last_hud) {
+        const int32_t pre_fn_idx = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(func) + kUObjName);
+        if (pre_fn_idx == g_fname_post_render && is_valid_uobject(g_paused_world_info)) {
+            pauser_slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(g_paused_world_info) + g_wi_pauser_off);
+            saved_pauser = *pauser_slot;
+            if (saved_pauser != nullptr) {
+                *pauser_slot = nullptr;
+            } else {
+                pauser_slot = nullptr;
+            }
+        }
+    }
+
     g_orig_process_event(obj, func, parms, result);
+
+    if (pauser_slot) {
+        *pauser_slot = saved_pauser;
+    }
 
     if (!g_pov_cb || !obj || !func) return;
 
@@ -1183,6 +1287,7 @@ bool ue3_init(PovCallback pov_cb, HudHiddenCallback hud_cb)
 
 void ue3_shutdown()
 {
+    restore_hidden_hud();
     ue3_set_world_frozen(false, nullptr);
     if (g_calc_scene_view_addr) MH_DisableHook(g_calc_scene_view_addr);
     if (g_world_tick_addr) MH_DisableHook(g_world_tick_addr);

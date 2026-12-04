@@ -19,7 +19,7 @@ const char* const kBindName[kBinds] = {
 };
 
 const char* const kBindDefaults[kBinds] = {
-    "F5", "F8", "F7", "R", "W", "S", "A", "D", "E Space", "Q C", "Z", "X", "LShift", "LCtrl", "Minus", "Equals",
+    "F5", "F8", "F7", "R", "W", "S", "A", "D", "E", "Q", "Z", "X", "LShift", "LCtrl", "Minus", "Equals",
 };
 
 std::string trim(const std::string& s)
@@ -158,6 +158,8 @@ void config_load(const wchar_t* dir, FreeCamConfig& cfg)
     cfg.mouse_look = get_bool("DOD3_FREECAM_MOUSE", true);
     cfg.world_up = get_bool("DOD3_FREECAM_WORLD_UP", false);
     cfg.log_view = get_bool("DOD3_FREECAM_LOG", false);
+    cfg.start_frozen = get_bool("DOD3_FREECAM_START_FROZEN", true);
+    cfg.start_hide_hud = get_bool("DOD3_FREECAM_START_HIDE_HUD", true);
 
     cfg.speed = get_float("DOD3_FREECAM_SPEED", 5.0f, 40000.0f, 600.0f);
     cfg.sens = get_float("DOD3_FREECAM_SENS", 0.05f, 20.0f, 1.0f);

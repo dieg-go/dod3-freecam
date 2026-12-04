@@ -21,18 +21,24 @@ PadSnapshot g_pad{};
 HWND g_game_hwnd = nullptr;
 WNDPROC g_orig_wndproc = nullptr;
 bool g_raw_mouse_registered = false;
+std::atomic<bool> g_raw_mouse_seen{ false };
+bool g_cursor_centered = false;
+POINT g_cursor_center{};
 
 using FnXInputGetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 using FnGetAsyncKeyState = SHORT(WINAPI*)(int);
 using FnGetKeyState = SHORT(WINAPI*)(int);
+using FnSetCursorPos = BOOL(WINAPI*)(int, int);
 
 FnXInputGetState g_orig_xinput_get_state = nullptr;
 FnGetAsyncKeyState g_orig_get_async_key_state = nullptr;
 FnGetKeyState g_orig_get_key_state = nullptr;
+FnSetCursorPos g_orig_set_cursor_pos = nullptr;
 
 void* g_xinput_target = nullptr;
 void* g_get_async_key_state_target = nullptr;
 void* g_get_key_state_target = nullptr;
+void* g_set_cursor_pos_target = nullptr;
 
 float norm_stick(SHORT v)
 {
@@ -75,6 +81,38 @@ SHORT WINAPI hook_get_key_state(int vkey)
     return g_orig_get_key_state(vkey);
 }
 
+BOOL WINAPI hook_set_cursor_pos(int x, int y)
+{
+    if (g_blocking.load(std::memory_order_relaxed)) return TRUE;
+    return g_orig_set_cursor_pos(x, y);
+}
+
+bool get_window_center(POINT* out)
+{
+    if (!g_game_hwnd || !IsWindow(g_game_hwnd) || !out) return false;
+    RECT rc{};
+    if (!GetClientRect(g_game_hwnd, &rc)) return false;
+    POINT c{ (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2 };
+    if (!ClientToScreen(g_game_hwnd, &c)) return false;
+    *out = c;
+    return true;
+}
+
+bool register_raw_mouse()
+{
+    if (!g_game_hwnd || !IsWindow(g_game_hwnd)) return false;
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;  // Generic Desktop
+    rid.usUsage = 0x02;      // Mouse
+    rid.dwFlags = 0;
+    rid.hwndTarget = g_game_hwnd;
+    if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+        g_raw_mouse_registered = true;
+        return true;
+    }
+    return false;
+}
+
 LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_INPUT) {
@@ -86,8 +124,13 @@ LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
                 if (raw->header.dwType == RIM_TYPEMOUSE) {
                     if ((raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
-                        g_mouse_dx.fetch_add((int)raw->data.mouse.lLastX, std::memory_order_relaxed);
-                        g_mouse_dy.fetch_add((int)raw->data.mouse.lLastY, std::memory_order_relaxed);
+                        const int dx = (int)raw->data.mouse.lLastX;
+                        const int dy = (int)raw->data.mouse.lLastY;
+                        if (dx != 0 || dy != 0) {
+                            g_raw_mouse_seen.store(true, std::memory_order_relaxed);
+                            g_mouse_dx.fetch_add(dx, std::memory_order_relaxed);
+                            g_mouse_dy.fetch_add(dy, std::memory_order_relaxed);
+                        }
                     }
                     if (raw->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) {
                         const SHORT wd = static_cast<SHORT>(raw->data.mouse.usButtonData);
@@ -103,7 +146,7 @@ LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     if (msg == WM_MOUSEWHEEL) {
         const SHORT wd = GET_WHEEL_DELTA_WPARAM(wp);
-        if (!g_raw_mouse_registered) {
+        if (!g_raw_mouse_seen.load(std::memory_order_relaxed)) {
             g_wheel_delta.fetch_add((int)(wd / WHEEL_DELTA), std::memory_order_relaxed);
         }
         if (g_blocking.load(std::memory_order_relaxed)) {
@@ -188,6 +231,14 @@ bool input_init()
             MH_EnableHook(g_get_key_state_target) == MH_OK) {
             log_printf("[input] Hooked user32!GetKeyState");
         }
+
+        g_set_cursor_pos_target = reinterpret_cast<void*>(GetProcAddress(user32, "SetCursorPos"));
+        if (g_set_cursor_pos_target &&
+            MH_CreateHook(g_set_cursor_pos_target, reinterpret_cast<void*>(&hook_set_cursor_pos),
+                          reinterpret_cast<void**>(&g_orig_set_cursor_pos)) == MH_OK &&
+            MH_EnableHook(g_set_cursor_pos_target) == MH_OK) {
+            log_printf("[input] Hooked user32!SetCursorPos");
+        }
     }
 
     input_poll_window();
@@ -197,6 +248,7 @@ bool input_init()
 void input_shutdown()
 {
     g_blocking.store(false);
+    g_cursor_centered = false;
     if (g_game_hwnd && g_orig_wndproc && IsWindow(g_game_hwnd)) {
         SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
     }
@@ -206,6 +258,7 @@ void input_shutdown()
     if (g_xinput_target) MH_DisableHook(g_xinput_target);
     if (g_get_async_key_state_target) MH_DisableHook(g_get_async_key_state_target);
     if (g_get_key_state_target) MH_DisableHook(g_get_key_state_target);
+    if (g_set_cursor_pos_target) MH_DisableHook(g_set_cursor_pos_target);
 }
 
 void input_poll_window()
@@ -221,13 +274,7 @@ void input_poll_window()
         SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hook_wndproc)));
     log_printf("[input] Subclassed game HWND=%p", g_game_hwnd);
 
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01;  // Generic Desktop
-    rid.usUsage = 0x02;      // Mouse
-    rid.dwFlags = 0;
-    rid.hwndTarget = g_game_hwnd;
-    if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
-        g_raw_mouse_registered = true;
+    if (register_raw_mouse()) {
         log_printf("[input] Registered RawInput mouse on game HWND");
     }
 }
@@ -251,8 +298,32 @@ bool input_key_down(int vk)
 
 void input_take_mouse_delta(int* out_dx, int* out_dy)
 {
-    if (out_dx) *out_dx = g_mouse_dx.exchange(0, std::memory_order_relaxed);
-    if (out_dy) *out_dy = g_mouse_dy.exchange(0, std::memory_order_relaxed);
+    int dx = g_mouse_dx.exchange(0, std::memory_order_relaxed);
+    int dy = g_mouse_dy.exchange(0, std::memory_order_relaxed);
+
+    // Fallback to GetCursorPos center-warp if RawInput isn't delivering WM_INPUT
+    if (!g_raw_mouse_seen.load(std::memory_order_relaxed) &&
+        g_blocking.load(std::memory_order_relaxed) && input_is_focused()) {
+        POINT center{};
+        if (get_window_center(&center)) {
+            POINT cur{};
+            if (GetCursorPos(&cur)) {
+                if (g_cursor_centered) {
+                    dx += cur.x - g_cursor_center.x;
+                    dy += cur.y - g_cursor_center.y;
+                }
+                g_cursor_center = center;
+                g_cursor_centered = true;
+                if (cur.x != center.x || cur.y != center.y) {
+                    if (g_orig_set_cursor_pos) g_orig_set_cursor_pos(center.x, center.y);
+                    else SetCursorPos(center.x, center.y);
+                }
+            }
+        }
+    }
+
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
 }
 
 int input_take_wheel_delta()
@@ -287,11 +358,16 @@ void input_set_blocking(bool block)
 {
     const bool prev = g_blocking.exchange(block, std::memory_order_relaxed);
     if (block && !prev) {
+        // Re-assert RawInput in case DirectInput8 overwrote it during startup
+        g_raw_mouse_seen.store(false, std::memory_order_relaxed);
+        register_raw_mouse();
+
         // Drain stale deltas when entering Free Cam
         g_mouse_dx.store(0, std::memory_order_relaxed);
         g_mouse_dy.store(0, std::memory_order_relaxed);
         g_wheel_delta.store(0, std::memory_order_relaxed);
-        // Clip cursor to game window so mouse look never hits screen edge
+
+        // Clip cursor to game window and center it for fallback delta tracking
         if (g_game_hwnd && IsWindow(g_game_hwnd)) {
             RECT rc{};
             if (GetClientRect(g_game_hwnd, &rc)) {
@@ -302,8 +378,14 @@ void input_set_blocking(bool block)
                 RECT clip{ tl.x, tl.y, br.x, br.y };
                 ClipCursor(&clip);
             }
+            if (get_window_center(&g_cursor_center)) {
+                g_cursor_centered = true;
+                if (g_orig_set_cursor_pos) g_orig_set_cursor_pos(g_cursor_center.x, g_cursor_center.y);
+                else SetCursorPos(g_cursor_center.x, g_cursor_center.y);
+            }
         }
     } else if (!block && prev) {
+        g_cursor_centered = false;
         ClipCursor(nullptr);
     }
 }

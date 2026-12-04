@@ -9,15 +9,15 @@ struct FreeCamPov {
     float fov;
 };
 
-// Callback invoked from Sqex03GameCamera.UpdateViewTarget after the game computes OutVT.
-// Return true to write `pov` back into OutVT.POV.
+// Callback invoked from ULocalPlayer::CalcSceneView (fallback: UpdateCamera / PlayerTick).
+// Return true to override the rendered POV (location, rotation, FOV).
 using PovCallback = bool (*)(bool is_gameplay, void* pawn, FreeCamPov* pov);
 using HudHiddenCallback = bool (*)();
 
 bool ue3_init(PovCallback pov_cb, HudHiddenCallback hud_cb);
 void ue3_shutdown();
 
-// Freeze / unfreeze the world (AWorldInfo::bPlayersOnly + player pawn CustomTimeDilation).
+// Freeze / unfreeze the world (pauses UWorld::Tick; falls back to bPlayersOnly + CustomTimeDilation).
 bool ue3_set_world_frozen(bool on, void* pawn);
 void ue3_hold_world_frozen(void* pawn);
 

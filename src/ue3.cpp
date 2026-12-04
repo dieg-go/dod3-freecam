@@ -40,6 +40,12 @@ TArray<void*>* g_objects = nullptr;
 void** g_world_ptr = nullptr;
 void* g_process_event_addr = nullptr;
 void* g_is_draw_hud_addr = nullptr;
+void* g_world_tick_addr = nullptr;
+void* g_calc_scene_view_addr = nullptr;
+void* g_exec_set_force_pause_audio_addr = nullptr;
+
+using FnSetForcePauseAudio = void(__fastcall*)(void* unused_this, int32_t b_pause);
+FnSetForcePauseAudio g_set_force_pause_audio = nullptr;
 
 int g_fname_str_offset = -1;
 int g_struct_super_offset = -1;
@@ -63,22 +69,38 @@ int g_cam_cache_off = -1;       // ACamera::CameraCache (FCameraCacheEntry)
 int g_cam_cache_pov_off = 0x04; // FCameraCacheEntry::POV (float TimeStamp + FTPOV POV)
 int g_cam_vt_off = -1;          // ACamera::ViewTarget (FTViewTarget)
 int g_pc_camera_off = -1;       // APlayerController::PlayerCamera (ACamera*)
+int g_pc_pri_off = -1;          // AController::PlayerReplicationInfo (APlayerReplicationInfo*)
+int g_player_actor_off = 0x68;  // UPlayer::Actor (APlayerController*, verified via reflection)
 
 bool g_seen_update_camera = false;
 bool g_logged_camera_hook = false;
 
 int32_t g_fname_update_camera = -1;
 int32_t g_fname_player_tick = -1;
+int32_t g_fname_get_fov_angle = -1;
+int32_t g_fname_get_player_view_point = -1;
 ULONGLONG g_next_reflect_try_ms = 0;
 int g_reflect_attempts = 0;
 
 std::atomic<bool> g_reflection_ready{ false };
 std::atomic<bool> g_reflection_failed{ false };
+std::atomic<bool> g_world_frozen{ false };
+std::atomic<bool> g_mod_set_pauser{ false };
+bool g_mod_paused_audio = false;
+void* g_paused_world_info = nullptr;
+void* g_last_pc = nullptr;
 
 PovCallback g_pov_cb = nullptr;
 HudHiddenCallback g_hud_cb = nullptr;
 
-// Saved pawn CustomTimeDilation while frozen
+// Scoped render-path camera override state (game thread only, active inside CalcSceneView)
+bool g_in_calc_scene_view = false;
+bool g_csv_override_active = false;
+FreeCamPov g_csv_override_pov{};
+bool g_has_last_game_pov = false;
+FreeCamPov g_last_game_pov{};
+
+// Saved pawn CustomTimeDilation while frozen (kept for selective freeze / fallback)
 void* g_frozen_pawn = nullptr;
 float g_saved_pawn_dilation = 1.0f;
 bool g_has_saved_dilation = false;
@@ -87,9 +109,14 @@ void* g_frozen_world_info = nullptr;
 // Original hooked functions
 using FnProcessEvent = void(__fastcall*)(void* obj, void* func, void* parms, void* result);
 using FnNativeExec = void(__fastcall*)(void* obj, void* stack, void* result);
+using FnWorldTick = void(__fastcall*)(void* world, int32_t tick_type, float delta_seconds);
+using FnCalcSceneView = void*(__fastcall*)(void* local_player, void* view_family, float* out_view_loc,
+                                           int32_t* out_view_rot, void* viewport, void* view_drawer);
 
 FnProcessEvent g_orig_process_event = nullptr;
 FnNativeExec g_orig_is_draw_hud = nullptr;
+FnWorldTick g_orig_world_tick = nullptr;
+FnCalcSceneView g_orig_calc_scene_view = nullptr;
 
 // PE section info
 struct SectionView {
@@ -194,6 +221,18 @@ void* find_native_exec(const char* name)
     void* fn = nullptr;
     memcpy(&fn, entry + 8, sizeof(fn));
     return fn;
+}
+
+void* find_function_by_wide_string(const wchar_t* needle)
+{
+    const uint8_t* str_addr = find_bytes(g_sec_rdata, needle, wcslen(needle) * sizeof(wchar_t));
+    if (!str_addr) return nullptr;
+    const uint8_t* xref = find_lea_xref(str_addr);
+    if (!xref) return nullptr;
+    DWORD64 img_base = 0;
+    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(xref), &img_base, nullptr);
+    if (!rf) return nullptr;
+    return reinterpret_cast<void*>(img_base + rf->BeginAddress);
 }
 
 void* find_process_event()
@@ -314,6 +353,36 @@ bool locate_engine_globals()
                                         reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))));
     } else {
         log_printf("[ue3] Warning: Failed to locate ASqex03GameHUDexecIsDrawHUD");
+    }
+
+    // 6. UWorld::Tick (for full World Freeze)
+    g_world_tick_addr = find_function_by_wide_string(L"Verifying SkeleltalMesh : DONE");
+    if (g_world_tick_addr) {
+        log_printf("[ue3] UWorld::Tick = %p (RVA 0x%llX)", g_world_tick_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_world_tick_addr) -
+                                        reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate UWorld::Tick (will fallback to bPlayersOnly)");
+    }
+
+    // 7. ULocalPlayer::CalcSceneView (render-path camera override)
+    g_calc_scene_view_addr = find_function_by_wide_string(L"RimLightColor");
+    if (g_calc_scene_view_addr) {
+        log_printf("[ue3] CalcSceneView= %p (RVA 0x%llX)", g_calc_scene_view_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_calc_scene_view_addr) -
+                                        reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate ULocalPlayer::CalcSceneView (will fallback to ProcessEvent)");
+    }
+
+    // 8. USqex03GameBGMManagerexecSetForcePauseAudio (for pausing audio/rhythm in sync during World Freeze)
+    g_exec_set_force_pause_audio_addr = find_native_exec("USqex03GameBGMManagerexecSetForcePauseAudio");
+    if (g_exec_set_force_pause_audio_addr) {
+        log_printf("[ue3] ForcePauseAud= %p (RVA 0x%llX)", g_exec_set_force_pause_audio_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_exec_set_force_pause_audio_addr) -
+                                        reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate USqex03GameBGMManagerexecSetForcePauseAudio");
     }
 
     return true;
@@ -629,21 +698,68 @@ void run_reflection_discovery_impl()
     }
     if (void* cls_pc = find_class_by_name("PlayerController")) {
         if (void* p = find_property_in_struct(cls_pc, "PlayerCamera")) g_pc_camera_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_pc, "PlayerReplicationInfo")) g_pc_pri_off = get_prop_offset(p);
+    }
+    if (void* cls_player = find_class_by_name("Player")) {
+        if (void* p = find_property_in_struct(cls_player, "Actor")) {
+            const int off = get_prop_offset(p);
+            if (off > 0) g_player_actor_off = off;
+        }
+    }
+
+    // Resolve USqex03GameBGMManager::SetForcePauseAudio via exec thunk vtable call (FF 90 <disp32>)
+    if (g_exec_set_force_pause_audio_addr && !g_set_force_pause_audio) {
+        const auto* code = reinterpret_cast<const uint8_t*>(g_exec_set_force_pause_audio_addr);
+        uint32_t vt_off = 0;
+        for (size_t i = 0; i + 6 <= 0x100; i++) {
+            if (code[i] == 0xFF && code[i + 1] == 0x90) {
+                uint32_t disp = 0;
+                memcpy(&disp, code + i + 2, 4);
+                if (disp >= 0x100 && disp <= 0x1000 && (disp & 7) == 0) {
+                    vt_off = disp;
+                    break;
+                }
+            }
+        }
+        if (vt_off != 0 && g_objects && ptr_plausible(g_objects->Data)) {
+            char cls_buf[64];
+            for (int32_t i = 0; i < g_objects->Count; i++) {
+                void* obj = g_objects->Data[i];
+                if (!ptr_plausible(obj)) continue;
+                void* cls = get_obj_class(obj);
+                if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
+                if (strcmp(cls_buf, "Sqex03GameBGMManager") != 0) continue;
+                void** vtable = nullptr;
+                memcpy(&vtable, obj, sizeof(vtable));
+                if (ptr_plausible(vtable)) {
+                    void* fn = vtable[vt_off / sizeof(void*)];
+                    const auto* fnb = reinterpret_cast<const uint8_t*>(fn);
+                    if (g_sec_text.start && fnb >= g_sec_text.start && fnb < g_sec_text.start + g_sec_text.size) {
+                        g_set_force_pause_audio = reinterpret_cast<FnSetForcePauseAudio>(fn);
+                        log_printf("[ue3] BGMManager::SetForcePauseAudio = %p (vtable+0x%X)", fn, vt_off);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     g_fname_update_camera = find_fname_index("UpdateCamera");
     g_fname_player_tick = find_fname_index("PlayerTick");
+    g_fname_get_fov_angle = find_fname_index("GetFOVAngle");
+    g_fname_get_player_view_point = find_fname_index("GetPlayerViewPoint");
 
     log_printf("[ue3] Reflection ready: Super=+0x%X Children=+0x%X PropOff=+0x%X BitMask=+0x%X",
                g_struct_super_offset, g_struct_children_offset, g_prop_offset_offset, g_bool_bitmask_offset);
     log_printf("[ue3] WorldInfo: bPlayersOnly=+0x%X (0x%08X), Pending=+0x%X (0x%08X), Pauser=+0x%X",
                g_wi_players_only_off, g_wi_players_only_mask, g_wi_players_only_pending_off,
                g_wi_players_only_pending_mask, g_wi_pauser_off);
-    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X | PC::PlayerCamera=+0x%X",
-               g_actor_location_off, g_actor_custom_time_dilation_off, g_pc_camera_off);
+    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X | PC::PlayerCamera=+0x%X PC::PRI=+0x%X Player::Actor=+0x%X",
+               g_actor_location_off, g_actor_custom_time_dilation_off, g_pc_camera_off, g_pc_pri_off, g_player_actor_off);
     log_printf("[ue3] Camera: CameraCache=+0x%X (POV=+0x%X) ViewTarget=+0x%X (Target=+0x%X POV=+0x%X)",
                g_cam_cache_off, g_cam_cache_pov_off, g_cam_vt_off, g_vt_target_off, g_vt_pov_off);
-    log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d", g_fname_update_camera, g_fname_player_tick);
+    log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d",
+               g_fname_update_camera, g_fname_player_tick, g_fname_get_fov_angle, g_fname_get_player_view_point);
 
     g_reflection_ready.store(true, std::memory_order_release);
 }
@@ -692,8 +808,17 @@ void* find_live_world_info()
     return fallback;
 }
 
+bool is_valid_uobject(const void* obj)
+{
+    if (!ptr_plausible(obj) || !g_objects || !ptr_plausible(g_objects->Data)) return false;
+    int32_t idx = -1;
+    memcpy(&idx, reinterpret_cast<const uint8_t*>(obj) + kUObjInternalIndex, 4);
+    return idx >= 0 && idx < g_objects->Count && g_objects->Data[idx] == obj;
+}
+
 bool is_game_paused()
 {
+    if (g_mod_set_pauser.load(std::memory_order_relaxed)) return false;
     if (!g_reflection_ready.load(std::memory_order_acquire) || g_wi_pauser_off < 0) return false;
     void* wi = find_live_world_info();
     if (!ptr_plausible(wi)) return false;
@@ -744,6 +869,77 @@ bool str_icontains(const char* hay, const char* needle)
     return false;
 }
 
+void* find_player_replication_info()
+{
+    if (g_pc_pri_off >= 0 && is_valid_uobject(g_last_pc)) {
+        void* pri = nullptr;
+        memcpy(&pri, reinterpret_cast<const uint8_t*>(g_last_pc) + g_pc_pri_off, sizeof(pri));
+        if (is_valid_uobject(pri)) return pri;
+    }
+    if (!g_objects || !ptr_plausible(g_objects->Data)) return nullptr;
+    char cls_buf[64];
+    for (int32_t i = g_objects->Count - 1; i >= 0; i--) {
+        void* obj = g_objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
+        void* cls = get_obj_class(obj);
+        if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
+        if (str_icontains(cls_buf, "PlayerReplicationInfo")) return obj;
+    }
+    return nullptr;
+}
+
+void call_set_force_pause_audio(bool pause)
+{
+    if (!g_set_force_pause_audio) return;
+    __try {
+        g_set_force_pause_audio(nullptr, pause ? 1 : 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log_printf("[ue3] Exception 0x%08X in SetForcePauseAudio(%d)", GetExceptionCode(), pause ? 1 : 0);
+    }
+}
+
+void set_headless_pause(bool on)
+{
+    if (on) {
+        if (g_reflection_ready.load(std::memory_order_acquire) && g_wi_pauser_off >= 0 &&
+            !g_mod_set_pauser.load(std::memory_order_relaxed)) {
+            void* wi = find_live_world_info();
+            if (is_valid_uobject(wi)) {
+                void* cur_pauser = nullptr;
+                memcpy(&cur_pauser, reinterpret_cast<const uint8_t*>(wi) + g_wi_pauser_off, sizeof(cur_pauser));
+                if (cur_pauser == nullptr) {
+                    void* pri = find_player_replication_info();
+                    if (is_valid_uobject(pri)) {
+                        memcpy(reinterpret_cast<uint8_t*>(wi) + g_wi_pauser_off, &pri, sizeof(pri));
+                        g_paused_world_info = wi;
+                        g_mod_set_pauser.store(true, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+        if (!g_mod_paused_audio && g_set_force_pause_audio) {
+            call_set_force_pause_audio(true);
+            g_mod_paused_audio = true;
+        }
+    } else {
+        if (g_mod_set_pauser.load(std::memory_order_relaxed)) {
+            void* wi = find_live_world_info();
+            void* target_wi = is_valid_uobject(wi) ? wi : g_paused_world_info;
+            if (is_valid_uobject(target_wi) && g_wi_pauser_off >= 0) {
+                void* null_pauser = nullptr;
+                memcpy(reinterpret_cast<uint8_t*>(target_wi) + g_wi_pauser_off, &null_pauser, sizeof(null_pauser));
+            }
+            g_paused_world_info = nullptr;
+            g_mod_set_pauser.store(false, std::memory_order_relaxed);
+        }
+        if (g_mod_paused_audio) {
+            call_set_force_pause_audio(false);
+            g_mod_paused_audio = false;
+        }
+    }
+}
+
 void apply_camera_pov_override(void* camera, const char* source_event)
 {
     if (!g_pov_cb || !ptr_plausible(camera) || g_cam_cache_off < 0) return;
@@ -783,6 +979,84 @@ void apply_camera_pov_override(void* camera, const char* source_event)
     }
 }
 
+void __fastcall hook_world_tick(void* world, int32_t tick_type, float delta_seconds)
+{
+    if (g_world_frozen.load(std::memory_order_relaxed) &&
+        (!g_world_ptr || !ptr_plausible(*g_world_ptr) || world == *g_world_ptr)) {
+        return;
+    }
+    g_orig_world_tick(world, tick_type, delta_seconds);
+}
+
+void* __fastcall hook_calc_scene_view(void* local_player, void* view_family, float* out_view_loc,
+                                      int32_t* out_view_rot, void* viewport, void* view_drawer)
+{
+    if (!g_pov_cb || !ptr_plausible(local_player)) {
+        return g_orig_calc_scene_view(local_player, view_family, out_view_loc, out_view_rot, viewport, view_drawer);
+    }
+
+    if (!g_reflection_ready.load(std::memory_order_acquire)) {
+        if (!g_reflection_failed.load(std::memory_order_relaxed)) {
+            ensure_reflection_ready();
+        }
+        return g_orig_calc_scene_view(local_player, view_family, out_view_loc, out_view_rot, viewport, view_drawer);
+    }
+
+    // Resolve PlayerController -> PlayerCamera -> ViewTarget for is_gameplay / pawn detection
+    void* actor = nullptr;
+    memcpy(&actor, reinterpret_cast<const uint8_t*>(local_player) + g_player_actor_off, sizeof(actor));
+    if (ptr_plausible(actor)) g_last_pc = actor;
+
+    void* cam = nullptr;
+    if (ptr_plausible(actor) && g_pc_camera_off >= 0) {
+        memcpy(&cam, reinterpret_cast<const uint8_t*>(actor) + g_pc_camera_off, sizeof(cam));
+    }
+
+    void* target = nullptr;
+    if (ptr_plausible(cam) && g_cam_vt_off >= 0) {
+        memcpy(&target, reinterpret_cast<const uint8_t*>(cam) + g_cam_vt_off + g_vt_target_off, sizeof(target));
+    }
+
+    bool is_gameplay = false;
+    char tgt_cls[64] = "none";
+    if (ptr_plausible(target)) {
+        void* tcls = get_obj_class(target);
+        if (tcls && get_obj_name(tcls, tgt_cls, sizeof(tgt_cls))) {
+            is_gameplay = str_icontains(tgt_cls, "Pawn");
+        }
+    }
+
+    FreeCamPov pov{};
+    if (g_has_last_game_pov) {
+        pov = g_last_game_pov;
+    } else if (ptr_plausible(cam) && g_cam_cache_off >= 0) {
+        memcpy(&pov, reinterpret_cast<const uint8_t*>(cam) + g_cam_cache_off + g_cam_cache_pov_off, sizeof(pov));
+    }
+
+    if (!g_logged_camera_hook && (g_has_last_game_pov || ptr_plausible(cam))) {
+        g_logged_camera_hook = true;
+        char cam_cls[64] = "none";
+        if (ptr_plausible(cam)) {
+            if (void* c = get_obj_class(cam)) get_obj_name(c, cam_cls, sizeof(cam_cls));
+        }
+        log_printf("[ue3] Camera hook active via CalcSceneView: cam=%s target=%s POV=(%.1f, %.1f, %.1f) FOV=%.1f",
+                   cam_cls, tgt_cls, (double)pov.location[0], (double)pov.location[1], (double)pov.location[2],
+                   (double)pov.fov);
+    }
+
+    const bool override_now = g_pov_cb(is_gameplay, is_gameplay ? target : nullptr, &pov);
+    if (override_now) {
+        g_csv_override_pov = pov;
+        g_csv_override_active = true;
+    }
+
+    g_in_calc_scene_view = true;
+    void* view = g_orig_calc_scene_view(local_player, view_family, out_view_loc, out_view_rot, viewport, view_drawer);
+    g_in_calc_scene_view = false;
+    g_csv_override_active = false;
+    return view;
+}
+
 void __fastcall hook_process_event(void* obj, void* func, void* parms, void* result)
 {
     g_orig_process_event(obj, func, parms, result);
@@ -797,6 +1071,31 @@ void __fastcall hook_process_event(void* obj, void* func, void* parms, void* res
     }
 
     const int32_t fn_idx = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(func) + kUObjName);
+
+    // Primary render-path override: intercept GetFOVAngle & GetPlayerViewPoint inside CalcSceneView
+    if (g_orig_calc_scene_view) {
+        if (!g_in_calc_scene_view || !parms) return;
+        if (fn_idx == g_fname_get_fov_angle) {
+            if (g_csv_override_active) {
+                *reinterpret_cast<float*>(parms) = g_csv_override_pov.fov;
+            } else {
+                g_last_game_pov.fov = *reinterpret_cast<const float*>(parms);
+            }
+        } else if (fn_idx == g_fname_get_player_view_point) {
+            auto* p = reinterpret_cast<uint8_t*>(parms);
+            if (g_csv_override_active) {
+                memcpy(p, g_csv_override_pov.location, 12);
+                memcpy(p + 12, g_csv_override_pov.rotation, 12);
+            } else {
+                memcpy(g_last_game_pov.location, p, 12);
+                memcpy(g_last_game_pov.rotation, p + 12, 12);
+                g_has_last_game_pov = true;
+            }
+        }
+        return;
+    }
+
+    // Fallback path if CalcSceneView was not hooked
     if (fn_idx != g_fname_update_camera && fn_idx != g_fname_player_tick) return;
 
     if (fn_idx == g_fname_update_camera) {
@@ -857,18 +1156,57 @@ bool ue3_init(PovCallback pov_cb, HudHiddenCallback hud_cb)
         }
     }
 
+    if (g_world_tick_addr) {
+        if (MH_CreateHook(g_world_tick_addr, reinterpret_cast<void*>(&hook_world_tick),
+                          reinterpret_cast<void**>(&g_orig_world_tick)) == MH_OK &&
+            MH_EnableHook(g_world_tick_addr) == MH_OK) {
+            log_printf("[ue3] Hooked UWorld::Tick");
+        } else {
+            g_orig_world_tick = nullptr;
+            log_printf("[ue3] Warning: Failed to hook UWorld::Tick (will fallback to bPlayersOnly)");
+        }
+    }
+
+    if (g_calc_scene_view_addr) {
+        if (MH_CreateHook(g_calc_scene_view_addr, reinterpret_cast<void*>(&hook_calc_scene_view),
+                          reinterpret_cast<void**>(&g_orig_calc_scene_view)) == MH_OK &&
+            MH_EnableHook(g_calc_scene_view_addr) == MH_OK) {
+            log_printf("[ue3] Hooked ULocalPlayer::CalcSceneView");
+        } else {
+            g_orig_calc_scene_view = nullptr;
+            log_printf("[ue3] Warning: Failed to hook ULocalPlayer::CalcSceneView (will fallback to ProcessEvent)");
+        }
+    }
+
     return true;
 }
 
 void ue3_shutdown()
 {
     ue3_set_world_frozen(false, nullptr);
+    if (g_calc_scene_view_addr) MH_DisableHook(g_calc_scene_view_addr);
+    if (g_world_tick_addr) MH_DisableHook(g_world_tick_addr);
     if (g_is_draw_hud_addr) MH_DisableHook(g_is_draw_hud_addr);
     if (g_process_event_addr) MH_DisableHook(g_process_event_addr);
 }
 
 bool ue3_set_world_frozen(bool on, void* pawn)
 {
+    if (g_orig_world_tick) {
+        if (on) {
+            set_headless_pause(true);
+            g_world_frozen.store(true, std::memory_order_relaxed);
+            log_printf("[ue3] World frozen (UWorld::Tick, pauser=%d, audio=%d)",
+                       g_mod_set_pauser.load(std::memory_order_relaxed) ? 1 : 0, g_mod_paused_audio ? 1 : 0);
+        } else {
+            g_world_frozen.store(false, std::memory_order_relaxed);
+            set_headless_pause(false);
+            log_printf("[ue3] World resumed (UWorld::Tick)");
+        }
+        return true;
+    }
+
+    // Fallback: reflection-based bPlayersOnly + pawn CustomTimeDilation (also kept for future selective freeze)
     ensure_reflection_ready();
     if (!g_reflection_ready.load(std::memory_order_acquire) || g_wi_players_only_off < 0 || !g_wi_players_only_mask) {
         return false;
@@ -903,6 +1241,7 @@ bool ue3_set_world_frozen(bool on, void* pawn)
 
 void ue3_hold_world_frozen(void* pawn)
 {
+    if (g_orig_world_tick) return;
     if (!g_reflection_ready.load(std::memory_order_acquire) || g_wi_players_only_off < 0 || !g_wi_players_only_mask)
         return;
     void* wi = find_live_world_info();

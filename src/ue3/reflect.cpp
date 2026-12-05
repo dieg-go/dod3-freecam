@@ -1,0 +1,674 @@
+#include "ue3/reflect.h"
+#include "ue3/scanner.h"
+#include "log.h"
+#include <windows.h>
+#include <math.h>
+#include <string.h>
+#include <atomic>
+
+namespace dod3::ue3 {
+
+namespace {
+
+EngineGlobals g_globals{};
+ReflectedOffsets g_offsets{};
+
+int g_fname_str_offset = -1;
+int g_struct_super_offset = -1;
+int g_struct_children_offset = -1;
+int g_prop_offset_offset = -1;
+int g_bool_bitmask_offset = -1;
+
+void* g_cls_world_info = nullptr;
+void* g_cached_world_info = nullptr;
+void* g_cached_world_info_cls = nullptr;
+void* g_last_pc = nullptr;
+void* g_last_hud = nullptr;
+
+ULONGLONG g_next_reflect_try_ms = 0;
+int g_reflect_attempts = 0;
+std::atomic<bool> g_reflection_ready{ false };
+std::atomic<bool> g_reflection_failed{ false };
+
+bool detect_fname_offset()
+{
+    if (g_fname_str_offset >= 0) return true;
+    if (!g_globals.names || !ptr_plausible(g_globals.names->Data) || g_globals.names->Count <= 0) return false;
+    void* entry0 = g_globals.names->Data[0];
+    if (!ptr_plausible_unaligned(entry0)) return false;
+    const auto* b = reinterpret_cast<const uint8_t*>(entry0);
+    const int candidates[] = { 0x14, 0x18, 0x10, 0x1C, 0x20 };
+    for (int off : candidates) {
+        if (memcmp(b + off, "None", 5) == 0) {
+            g_fname_str_offset = off;
+            log_printf("[ue3] FNameEntry string offset = +0x%X (ANSI)", off);
+            return true;
+        }
+        if (memcmp(b + off, L"None", 10) == 0) {
+            g_fname_str_offset = off;
+            log_printf("[ue3] FNameEntry string offset = +0x%X (UTF16)", off);
+            return true;
+        }
+    }
+    return false;
+}
+
+void run_reflection_discovery_impl()
+{
+    if (!g_globals.objects || !g_globals.names || g_globals.objects->Count < 2000 || g_globals.names->Count < 2000)
+        return;
+    if (g_globals.world_ptr && !ptr_plausible(*g_globals.world_ptr)) return;
+    if (!detect_fname_offset()) return;
+
+    void* cls_object = find_class_by_name("Object");
+    void* cls_actor = find_class_by_name("Actor");
+    void* cls_world_info = find_class_by_name("WorldInfo");
+    if (!cls_object || !cls_actor || !cls_world_info) {
+        log_printf("[ue3] Waiting for core classes (objects=%d names=%d obj=%p actor=%p wi=%p)",
+                   g_globals.objects->Count, g_globals.names->Count, cls_object, cls_actor, cls_world_info);
+        return;
+    }
+    g_cls_world_info = cls_world_info;
+
+    // 1. Discover UStruct::SuperField by locating cls_object inside cls_actor
+    for (int off = 0x60; off <= 0xC0; off += 4) {
+        void* p = nullptr;
+        memcpy(&p, reinterpret_cast<const uint8_t*>(cls_actor) + off, sizeof(p));
+        if (p == cls_object) {
+            g_struct_super_offset = off;
+            break;
+        }
+    }
+    if (g_struct_super_offset < 0) {
+        log_printf("[ue3] Failed to discover UStruct::SuperField");
+        g_reflection_failed.store(true);
+        return;
+    }
+
+    // 2. Discover UStruct::Children (immediately after SuperField, pointing to a UField whose Outer == cls_actor)
+    for (int off = g_struct_super_offset + 8; off <= g_struct_super_offset + 0x28; off += 4) {
+        void* p = nullptr;
+        memcpy(&p, reinterpret_cast<const uint8_t*>(cls_actor) + off, sizeof(p));
+        if (ptr_plausible(p) && get_obj_outer(p) == cls_actor) {
+            g_struct_children_offset = off;
+            break;
+        }
+    }
+    if (g_struct_children_offset < 0) {
+        log_printf("[ue3] Failed to discover UStruct::Children");
+        g_reflection_failed.store(true);
+        return;
+    }
+
+    // 3. Discover UProperty::Offset using Object's known properties: Outer=0x40, Name=0x48, Class=0x50
+    void* prop_outer = find_property_in_struct(cls_object, "Outer");
+    void* prop_name = find_property_in_struct(cls_object, "Name");
+    void* prop_class = find_property_in_struct(cls_object, "Class");
+    if (prop_outer && prop_name && prop_class) {
+        for (int off = 0x60; off <= 0xC0; off += 4) {
+            int32_t o1 = 0, o2 = 0, o3 = 0;
+            memcpy(&o1, reinterpret_cast<const uint8_t*>(prop_outer) + off, 4);
+            memcpy(&o2, reinterpret_cast<const uint8_t*>(prop_name) + off, 4);
+            memcpy(&o3, reinterpret_cast<const uint8_t*>(prop_class) + off, 4);
+            if (o1 == (int32_t)kUObjOuter && o2 == (int32_t)kUObjName && o3 == (int32_t)kUObjClass) {
+                g_prop_offset_offset = off;
+                break;
+            }
+        }
+    }
+    if (g_prop_offset_offset < 0) {
+        log_printf("[ue3] Failed to discover UProperty::Offset");
+        g_reflection_failed.store(true);
+        return;
+    }
+
+    // 4. Discover UBoolProperty::BitMask using WorldInfo::bPlayersOnly & bPlayersOnlyPending
+    void* prop_po = find_property_in_struct(cls_world_info, "bPlayersOnly");
+    void* prop_pop = find_property_in_struct(cls_world_info, "bPlayersOnlyPending");
+    if (prop_po && prop_pop) {
+        for (int off = g_prop_offset_offset + 4; off <= 0xE0; off += 4) {
+            uint32_t m1 = 0, m2 = 0;
+            memcpy(&m1, reinterpret_cast<const uint8_t*>(prop_po) + off, 4);
+            memcpy(&m2, reinterpret_cast<const uint8_t*>(prop_pop) + off, 4);
+            const bool p1 = m1 != 0 && (m1 & (m1 - 1)) == 0;
+            const bool p2 = m2 != 0 && (m2 & (m2 - 1)) == 0;
+            if (p1 && p2 && m1 != m2) {
+                g_bool_bitmask_offset = off;
+                break;
+            }
+        }
+    }
+
+    // 5. Cache key gameplay / camera / world properties
+    if (prop_po) {
+        g_offsets.wi_players_only_off = get_prop_offset(prop_po);
+        g_offsets.wi_players_only_mask = get_bool_bitmask(prop_po);
+    }
+    if (prop_pop) {
+        g_offsets.wi_players_only_pending_off = get_prop_offset(prop_pop);
+        g_offsets.wi_players_only_pending_mask = get_bool_bitmask(prop_pop);
+    }
+    if (void* p = find_property_in_struct(cls_world_info, "Pauser")) {
+        g_offsets.wi_pauser_off = get_prop_offset(p);
+    }
+    if (void* p = find_property_in_struct(cls_actor, "Location")) {
+        g_offsets.actor_location_off = get_prop_offset(p);
+    }
+    if (void* p = find_property_in_struct(cls_actor, "CustomTimeDilation")) {
+        g_offsets.actor_custom_time_dilation_off = get_prop_offset(p);
+    }
+    if (void* p = find_property_in_struct(cls_actor, "WorldInfo")) {
+        g_offsets.actor_world_info_off = get_prop_offset(p);
+    }
+
+    // Verify FTViewTarget, FCameraCacheEntry, Camera, and PlayerController layouts via reflection
+    if (void* st_vt = find_struct_by_name("TViewTarget")) {
+        if (void* p_t = find_property_in_struct(st_vt, "Target")) g_offsets.vt_target_off = get_prop_offset(p_t);
+        if (void* p_p = find_property_in_struct(st_vt, "POV")) g_offsets.vt_pov_off = get_prop_offset(p_p);
+    }
+    if (void* st_cc = find_struct_by_name("TCameraCacheEntry")) {
+        if (void* p_p = find_property_in_struct(st_cc, "POV")) g_offsets.cam_cache_pov_off = get_prop_offset(p_p);
+    }
+    if (void* cls_cam = find_class_by_name("Camera")) {
+        if (void* p = find_property_in_struct(cls_cam, "CameraCache")) g_offsets.cam_cache_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_cam, "ViewTarget")) g_offsets.cam_vt_off = get_prop_offset(p);
+    }
+    if (void* cls_pc = find_class_by_name("PlayerController")) {
+        if (void* p = find_property_in_struct(cls_pc, "PlayerCamera")) g_offsets.pc_camera_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_pc, "PlayerReplicationInfo"))
+            g_offsets.pc_pri_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_pc, "myHUD")) g_offsets.pc_my_hud_off = get_prop_offset(p);
+    }
+    if (void* cls_hud = find_class_by_name("HUD")) {
+        if (void* p = find_property_in_struct(cls_hud, "bShowHUD")) {
+            g_offsets.hud_show_hud_off = get_prop_offset(p);
+            g_offsets.hud_show_hud_mask = get_bool_bitmask(p);
+        }
+    }
+    if (void* cls_player = find_class_by_name("Player")) {
+        if (void* p = find_property_in_struct(cls_player, "Actor")) {
+            const int off = get_prop_offset(p);
+            if (off > 0) g_offsets.player_actor_off = off;
+        }
+    }
+
+    // Resolve USqex03GameBGMManager::SetForcePauseAudio via exec thunk vtable call (FF 90 <disp32>)
+    if (g_globals.exec_set_force_pause_audio_addr && !g_globals.set_force_pause_audio) {
+        const auto* code = reinterpret_cast<const uint8_t*>(g_globals.exec_set_force_pause_audio_addr);
+        uint32_t vt_off = 0;
+        for (size_t i = 0; i + 6 <= 0x100; i++) {
+            if (code[i] == 0xFF && code[i + 1] == 0x90) {
+                uint32_t disp = 0;
+                memcpy(&disp, code + i + 2, 4);
+                if (disp >= 0x100 && disp <= 0x1000 && (disp & 7) == 0) {
+                    vt_off = disp;
+                    break;
+                }
+            }
+        }
+        if (vt_off != 0 && g_globals.objects && ptr_plausible(g_globals.objects->Data)) {
+            char cls_buf[64];
+            for (int32_t i = 0; i < g_globals.objects->Count; i++) {
+                void* obj = g_globals.objects->Data[i];
+                if (!ptr_plausible(obj)) continue;
+                void* cls = get_obj_class(obj);
+                if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
+                if (strcmp(cls_buf, "Sqex03GameBGMManager") != 0) continue;
+                void** vtable = nullptr;
+                memcpy(&vtable, obj, sizeof(vtable));
+                if (ptr_plausible(vtable)) {
+                    void* fn = vtable[vt_off / sizeof(void*)];
+                    if (in_text_section(fn)) {
+                        g_globals.set_force_pause_audio = reinterpret_cast<FnSetForcePauseAudio>(fn);
+                        log_printf("[ue3] BGMManager::SetForcePauseAudio = %p (vtable+0x%X)", fn, vt_off);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    g_offsets.fname_update_camera = find_fname_index("UpdateCamera");
+    g_offsets.fname_player_tick = find_fname_index("PlayerTick");
+    g_offsets.fname_get_fov_angle = find_fname_index("GetFOVAngle");
+    g_offsets.fname_get_player_view_point = find_fname_index("GetPlayerViewPoint");
+    g_offsets.fname_post_render = find_fname_index("PostRender");
+
+    log_printf("[ue3] Reflection ready: Super=+0x%X Children=+0x%X PropOff=+0x%X BitMask=+0x%X",
+               g_struct_super_offset, g_struct_children_offset, g_prop_offset_offset, g_bool_bitmask_offset);
+    log_printf("[ue3] WorldInfo: bPlayersOnly=+0x%X (0x%08X), Pending=+0x%X (0x%08X), Pauser=+0x%X",
+               g_offsets.wi_players_only_off, g_offsets.wi_players_only_mask, g_offsets.wi_players_only_pending_off,
+               g_offsets.wi_players_only_pending_mask, g_offsets.wi_pauser_off);
+    log_printf("[ue3] Actor: Location=+0x%X CustomTimeDilation=+0x%X WorldInfo=+0x%X | PC::PlayerCamera=+0x%X "
+               "PC::PRI=+0x%X PC::myHUD=+0x%X Player::Actor=+0x%X",
+               g_offsets.actor_location_off, g_offsets.actor_custom_time_dilation_off, g_offsets.actor_world_info_off,
+               g_offsets.pc_camera_off, g_offsets.pc_pri_off, g_offsets.pc_my_hud_off, g_offsets.player_actor_off);
+    log_printf("[ue3] HUD: bShowHUD=+0x%X (0x%08X)", g_offsets.hud_show_hud_off, g_offsets.hud_show_hud_mask);
+    log_printf("[ue3] Camera: CameraCache=+0x%X (POV=+0x%X) ViewTarget=+0x%X (Target=+0x%X POV=+0x%X)",
+               g_offsets.cam_cache_off, g_offsets.cam_cache_pov_off, g_offsets.cam_vt_off, g_offsets.vt_target_off,
+               g_offsets.vt_pov_off);
+    log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d PostRender=%d",
+               g_offsets.fname_update_camera, g_offsets.fname_player_tick, g_offsets.fname_get_fov_angle,
+               g_offsets.fname_get_player_view_point, g_offsets.fname_post_render);
+
+    g_reflection_ready.store(true, std::memory_order_release);
+}
+
+}  // namespace
+
+EngineGlobals& globals() { return g_globals; }
+const ReflectedOffsets& offsets() { return g_offsets; }
+
+bool is_reflection_ready() { return g_reflection_ready.load(std::memory_order_acquire); }
+bool is_reflection_failed() { return g_reflection_failed.load(std::memory_order_relaxed); }
+
+void reset_runtime_caches()
+{
+    g_cached_world_info = nullptr;
+    g_cached_world_info_cls = nullptr;
+}
+
+bool locate_engine_globals()
+{
+    if (!init_pe_sections()) {
+        log_printf("[ue3] Failed to parse PE sections");
+        return false;
+    }
+
+    const uintptr_t img_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+
+    // 1. FName::Names
+    {
+        const char* s = "Index < Names.Num()";
+        const uint8_t* s_addr = find_bytes(sec_rdata(), s, strlen(s) + 1);
+        const uint8_t* xref = find_lea_xref(s_addr);
+        const uint8_t* num_addr = find_rip_data_before(xref, 0x50, false, 0x8B);
+        if (num_addr) {
+            g_globals.names = reinterpret_cast<TArray<void*>*>(const_cast<uint8_t*>(num_addr - 8));
+            log_printf("[ue3] FName::Names = %p (RVA 0x%llX)", g_globals.names,
+                       (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.names) - img_base));
+        } else {
+            log_printf("[ue3] Failed to locate FName::Names");
+            return false;
+        }
+    }
+
+    // 2. GObjObjects
+    {
+        const char* s = "GObjObjects(InIndex)==NULL";
+        const uint8_t* s_addr = find_bytes(sec_rdata(), s, strlen(s) + 1);
+        const uint8_t* xref = find_lea_xref(s_addr);
+        const uint8_t* data_addr = find_rip_data_before(xref, 0x50, true, 0x8B);
+        if (data_addr) {
+            g_globals.objects = reinterpret_cast<TArray<void*>*>(const_cast<uint8_t*>(data_addr));
+            log_printf("[ue3] GObjObjects  = %p (RVA 0x%llX)", g_globals.objects,
+                       (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.objects) - img_base));
+        } else {
+            log_printf("[ue3] Failed to locate GObjObjects");
+            return false;
+        }
+    }
+
+    // 3. GWorld
+    {
+        const char* s = "GWorld == this || GIsCooking";
+        const uint8_t* s_addr = find_bytes(sec_rdata(), s, strlen(s) + 1);
+        const uint8_t* xref = find_lea_xref(s_addr);
+        const uint8_t* gw_addr = find_rip_data_before(xref, 0x60, true, 0x39);
+        if (!gw_addr) gw_addr = find_rip_data_before(xref, 0x60, true, 0x3B);
+        if (gw_addr) {
+            g_globals.world_ptr = reinterpret_cast<void**>(const_cast<uint8_t*>(gw_addr));
+            log_printf("[ue3] GWorld       = %p (RVA 0x%llX)", g_globals.world_ptr,
+                       (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.world_ptr) - img_base));
+        } else {
+            log_printf("[ue3] Warning: Failed to locate GWorld (will fallback to GObjObjects)");
+        }
+    }
+
+    // 4. UObject::ProcessEvent
+    g_globals.process_event_addr = find_process_event();
+    if (!g_globals.process_event_addr) {
+        log_printf("[ue3] Failed to locate UObject::ProcessEvent");
+        return false;
+    }
+    log_printf("[ue3] ProcessEvent = %p (RVA 0x%llX)", g_globals.process_event_addr,
+               (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.process_event_addr) - img_base));
+
+    // 5. ASqex03GameHUDexecIsDrawHUD (for F7 Hide HUD)
+    g_globals.is_draw_hud_addr = find_native_exec("ASqex03GameHUDexecIsDrawHUD");
+    if (g_globals.is_draw_hud_addr) {
+        log_printf("[ue3] IsDrawHUD    = %p (RVA 0x%llX)", g_globals.is_draw_hud_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.is_draw_hud_addr) - img_base));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate ASqex03GameHUDexecIsDrawHUD");
+    }
+
+    // 6. UWorld::Tick (for full World Freeze)
+    g_globals.world_tick_addr = find_function_by_wide_string(L"Verifying SkeleltalMesh : DONE");
+    if (g_globals.world_tick_addr) {
+        log_printf("[ue3] UWorld::Tick = %p (RVA 0x%llX)", g_globals.world_tick_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.world_tick_addr) - img_base));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate UWorld::Tick (will fallback to bPlayersOnly)");
+    }
+
+    // 7. ULocalPlayer::CalcSceneView (render-path camera override)
+    g_globals.calc_scene_view_addr = find_function_by_wide_string(L"RimLightColor");
+    if (g_globals.calc_scene_view_addr) {
+        log_printf("[ue3] CalcSceneView= %p (RVA 0x%llX)", g_globals.calc_scene_view_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.calc_scene_view_addr) - img_base));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate ULocalPlayer::CalcSceneView (will fallback to ProcessEvent)");
+    }
+
+    // 8. USqex03GameBGMManagerexecSetForcePauseAudio (for pausing audio/rhythm in sync during World Freeze)
+    g_globals.exec_set_force_pause_audio_addr = find_native_exec("USqex03GameBGMManagerexecSetForcePauseAudio");
+    if (g_globals.exec_set_force_pause_audio_addr) {
+        log_printf("[ue3] ForcePauseAud= %p (RVA 0x%llX)", g_globals.exec_set_force_pause_audio_addr,
+                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.exec_set_force_pause_audio_addr) -
+                                        img_base));
+    } else {
+        log_printf("[ue3] Warning: Failed to locate USqex03GameBGMManagerexecSetForcePauseAudio");
+    }
+
+    return true;
+}
+
+void ensure_reflection_ready()
+{
+    if (is_reflection_ready() || is_reflection_failed()) return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_next_reflect_try_ms) return;
+    g_next_reflect_try_ms = now + 500;
+    if (++g_reflect_attempts > 60) {
+        log_printf("[ue3] Giving up on reflection discovery after 60 attempts");
+        g_reflection_failed.store(true);
+        return;
+    }
+
+    __try {
+        run_reflection_discovery_impl();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log_printf("[ue3] Exception 0x%08X during reflection discovery (attempt %d)", GetExceptionCode(),
+                   g_reflect_attempts);
+    }
+}
+
+bool read_fname(const FName& fn, char* out, size_t out_sz)
+{
+    if (!out || out_sz < 2) return false;
+    out[0] = '\0';
+    if (!detect_fname_offset()) return false;
+    if (fn.Index < 0 || fn.Index >= g_globals.names->Count) return false;
+    void* entry = g_globals.names->Data[fn.Index];
+    if (!ptr_plausible_unaligned(entry)) return false;
+
+    const auto* b = reinterpret_cast<const uint8_t*>(entry);
+    int32_t idx_flags = 0;
+    memcpy(&idx_flags, b + 8, 4);
+    const bool is_wide = (idx_flags & 1) != 0;
+    size_t len = 0;
+    if (is_wide) {
+        const auto* ws = reinterpret_cast<const wchar_t*>(b + g_fname_str_offset);
+        while (len + 1 < out_sz && ws[len] != 0) {
+            out[len] = (ws[len] >= 0x20 && ws[len] < 0x7F) ? (char)ws[len] : '?';
+            len++;
+        }
+    } else {
+        const auto* as = reinterpret_cast<const char*>(b + g_fname_str_offset);
+        while (len + 1 < out_sz && as[len] != 0) {
+            out[len] = as[len];
+            len++;
+        }
+    }
+    out[len] = '\0';
+    return len > 0;
+}
+
+int32_t find_fname_index(const char* target)
+{
+    if (!g_globals.names || !ptr_plausible(g_globals.names->Data) || !detect_fname_offset()) return -1;
+    char buf[128];
+    for (int32_t i = 0; i < g_globals.names->Count; i++) {
+        FName fn{ i, 0 };
+        if (read_fname(fn, buf, sizeof(buf)) && strcmp(buf, target) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool get_obj_name(const void* obj, char* out, size_t out_sz)
+{
+    if (!ptr_plausible(obj)) {
+        if (out && out_sz) out[0] = '\0';
+        return false;
+    }
+    FName fn{};
+    memcpy(&fn, reinterpret_cast<const uint8_t*>(obj) + kUObjName, sizeof(fn));
+    return read_fname(fn, out, out_sz);
+}
+
+void* get_obj_class(const void* obj)
+{
+    if (!ptr_plausible(obj)) return nullptr;
+    void* cls = nullptr;
+    memcpy(&cls, reinterpret_cast<const uint8_t*>(obj) + kUObjClass, sizeof(cls));
+    return cls;
+}
+
+void* get_obj_outer(const void* obj)
+{
+    if (!ptr_plausible(obj)) return nullptr;
+    void* outer = nullptr;
+    memcpy(&outer, reinterpret_cast<const uint8_t*>(obj) + kUObjOuter, sizeof(outer));
+    return outer;
+}
+
+uint64_t get_obj_flags(const void* obj)
+{
+    if (!ptr_plausible(obj)) return 0;
+    uint64_t f = 0;
+    memcpy(&f, reinterpret_cast<const uint8_t*>(obj) + kUObjFlags, sizeof(f));
+    return f;
+}
+
+bool is_valid_uobject(const void* obj)
+{
+    if (!ptr_plausible(obj) || !g_globals.objects || !ptr_plausible(g_globals.objects->Data)) return false;
+    int32_t idx = -1;
+    memcpy(&idx, reinterpret_cast<const uint8_t*>(obj) + kUObjInternalIndex, 4);
+    return idx >= 0 && idx < g_globals.objects->Count && g_globals.objects->Data[idx] == obj;
+}
+
+void* find_class_by_name(const char* name)
+{
+    if (!g_globals.objects || !ptr_plausible(g_globals.objects->Data)) return nullptr;
+    char buf[128];
+    char cls_buf[64];
+    for (int32_t i = 0; i < g_globals.objects->Count; i++) {
+        void* obj = g_globals.objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (!get_obj_name(obj, buf, sizeof(buf))) continue;
+        if (strcmp(buf, name) != 0) continue;
+        void* cls = get_obj_class(obj);
+        if (cls && get_obj_name(cls, cls_buf, sizeof(cls_buf)) && strcmp(cls_buf, "Class") == 0) {
+            return obj;
+        }
+    }
+    return nullptr;
+}
+
+void* find_struct_by_name(const char* name)
+{
+    if (!g_globals.objects || !ptr_plausible(g_globals.objects->Data)) return nullptr;
+    char buf[128];
+    char cls_buf[64];
+    for (int32_t i = 0; i < g_globals.objects->Count; i++) {
+        void* obj = g_globals.objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (!get_obj_name(obj, buf, sizeof(buf))) continue;
+        if (strcmp(buf, name) != 0) continue;
+        void* cls = get_obj_class(obj);
+        if (cls && get_obj_name(cls, cls_buf, sizeof(cls_buf)) &&
+            (strcmp(cls_buf, "ScriptStruct") == 0 || strcmp(cls_buf, "Class") == 0)) {
+            return obj;
+        }
+    }
+    return nullptr;
+}
+
+void* find_property_in_struct(void* ustruct, const char* prop_name)
+{
+    if (!ptr_plausible(ustruct) || g_struct_children_offset < 0) return nullptr;
+    char buf[128];
+    void* cur_struct = ustruct;
+    int depth = 0;
+    while (ptr_plausible(cur_struct) && depth++ < 32) {
+        void* child = nullptr;
+        memcpy(&child, reinterpret_cast<const uint8_t*>(cur_struct) + g_struct_children_offset, sizeof(child));
+        int guard = 0;
+        while (ptr_plausible(child) && guard++ < 4096) {
+            if (get_obj_name(child, buf, sizeof(buf)) && strcmp(buf, prop_name) == 0) {
+                return child;
+            }
+            void* next = nullptr;
+            memcpy(&next, reinterpret_cast<const uint8_t*>(child) + kUFieldNext, sizeof(next));
+            child = next;
+        }
+        if (g_struct_super_offset < 0) break;
+        void* super = nullptr;
+        memcpy(&super, reinterpret_cast<const uint8_t*>(cur_struct) + g_struct_super_offset, sizeof(super));
+        cur_struct = super;
+    }
+    return nullptr;
+}
+
+int get_prop_offset(void* prop)
+{
+    if (!ptr_plausible(prop) || g_prop_offset_offset < 0) return -1;
+    int32_t off = -1;
+    memcpy(&off, reinterpret_cast<const uint8_t*>(prop) + g_prop_offset_offset, sizeof(off));
+    return off;
+}
+
+uint32_t get_bool_bitmask(void* prop)
+{
+    if (!ptr_plausible(prop) || g_bool_bitmask_offset < 0) return 0;
+    uint32_t m = 0;
+    memcpy(&m, reinterpret_cast<const uint8_t*>(prop) + g_bool_bitmask_offset, sizeof(m));
+    return m;
+}
+
+void set_last_pc(void* pc) { g_last_pc = pc; }
+void* get_last_pc() { return g_last_pc; }
+void set_last_hud(void* hud) { g_last_hud = hud; }
+void* get_last_hud() { return g_last_hud; }
+
+void* find_live_world_info()
+{
+    if (!g_globals.objects || !ptr_plausible(g_globals.objects->Data)) return nullptr;
+    void* active_world = (g_globals.world_ptr && ptr_plausible(*g_globals.world_ptr)) ? *g_globals.world_ptr : nullptr;
+
+    auto matches_active_world = [active_world](const void* wi) -> bool {
+        if (!active_world) return true;
+        void* outer = get_obj_outer(wi);  // PersistentLevel
+        return outer && get_obj_outer(outer) == active_world;
+    };
+
+    // Fast path 1: cached WorldInfo still live, same class, and belongs to active GWorld
+    if (g_cached_world_info && is_valid_uobject(g_cached_world_info) &&
+        !(get_obj_flags(g_cached_world_info) & kRF_ClassDefaultObject) &&
+        get_obj_class(g_cached_world_info) == g_cached_world_info_cls &&
+        matches_active_world(g_cached_world_info)) {
+        return g_cached_world_info;
+    }
+
+    // Fast path 2: read AActor::WorldInfo directly from the active PlayerController
+    if (g_offsets.actor_world_info_off >= 0 && is_valid_uobject(g_last_pc)) {
+        void* wi = nullptr;
+        memcpy(&wi, reinterpret_cast<const uint8_t*>(g_last_pc) + g_offsets.actor_world_info_off, sizeof(wi));
+        if (is_valid_uobject(wi) && !(get_obj_flags(wi) & kRF_ClassDefaultObject) && matches_active_world(wi)) {
+            g_cached_world_info = wi;
+            g_cached_world_info_cls = get_obj_class(wi);
+            return wi;
+        }
+    }
+
+    // Fallback: scan GObjObjects once per level transition and cache the result
+    char cls_buf[64];
+    void* fallback = nullptr;
+    for (int32_t i = g_globals.objects->Count - 1; i >= 0; i--) {
+        void* obj = g_globals.objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
+        void* cls = get_obj_class(obj);
+        if (!cls) continue;
+        if (g_cls_world_info) {
+            if (cls != g_cls_world_info) continue;
+        } else {
+            if (!get_obj_name(cls, cls_buf, sizeof(cls_buf)) || strcmp(cls_buf, "WorldInfo") != 0) continue;
+        }
+        if (active_world && matches_active_world(obj)) {
+            g_cached_world_info = obj;
+            g_cached_world_info_cls = cls;
+            return obj;
+        }
+        if (!fallback) fallback = obj;
+    }
+    if (fallback) {
+        g_cached_world_info = fallback;
+        g_cached_world_info_cls = get_obj_class(fallback);
+    }
+    return fallback;
+}
+
+void* find_player_replication_info()
+{
+    if (g_offsets.pc_pri_off >= 0 && is_valid_uobject(g_last_pc)) {
+        void* pri = nullptr;
+        memcpy(&pri, reinterpret_cast<const uint8_t*>(g_last_pc) + g_offsets.pc_pri_off, sizeof(pri));
+        if (is_valid_uobject(pri)) return pri;
+    }
+    if (!g_globals.objects || !ptr_plausible(g_globals.objects->Data)) return nullptr;
+    char cls_buf[64];
+    for (int32_t i = g_globals.objects->Count - 1; i >= 0; i--) {
+        void* obj = g_globals.objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
+        void* cls = get_obj_class(obj);
+        if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
+        if (str_icontains(cls_buf, "PlayerReplicationInfo")) return obj;
+    }
+    return nullptr;
+}
+
+void* find_live_hud()
+{
+    if (g_offsets.pc_my_hud_off >= 0 && is_valid_uobject(g_last_pc)) {
+        void* hud = nullptr;
+        memcpy(&hud, reinterpret_cast<const uint8_t*>(g_last_pc) + g_offsets.pc_my_hud_off, sizeof(hud));
+        if (is_valid_uobject(hud)) return hud;
+    }
+    if (!g_globals.objects || !ptr_plausible(g_globals.objects->Data)) return nullptr;
+    char cls_buf[64];
+    for (int32_t i = g_globals.objects->Count - 1; i >= 0; i--) {
+        void* obj = g_globals.objects->Data[i];
+        if (!ptr_plausible(obj)) continue;
+        if (get_obj_flags(obj) & kRF_ClassDefaultObject) continue;
+        void* cls = get_obj_class(obj);
+        if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf))) continue;
+        if (strcmp(cls_buf, "Sqex03GameHUD") == 0 || strcmp(cls_buf, "HUD") == 0) return obj;
+    }
+    return nullptr;
+}
+
+bool get_actor_location(void* actor, float out_loc[3])
+{
+    if (!ptr_plausible(actor) || g_offsets.actor_location_off < 0 || !out_loc) return false;
+    memcpy(out_loc, reinterpret_cast<const uint8_t*>(actor) + g_offsets.actor_location_off, 12);
+    return isfinite(out_loc[0]) && isfinite(out_loc[1]) && isfinite(out_loc[2]);
+}
+
+}  // namespace dod3::ue3

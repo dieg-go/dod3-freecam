@@ -1,0 +1,112 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+namespace dod3::ue3 {
+
+template <typename T>
+struct TArray {
+    T* Data;
+    int32_t Count;
+    int32_t Max;
+};
+
+struct FName {
+    int32_t Index;
+    int32_t Number;
+};
+
+constexpr uint64_t kRF_ClassDefaultObject = 0x0000000200000000ULL;
+constexpr size_t kUObjFlags = 0x10;
+constexpr size_t kUObjInternalIndex = 0x38;
+constexpr size_t kUObjOuter = 0x40;
+constexpr size_t kUObjName = 0x48;
+constexpr size_t kUObjClass = 0x50;
+constexpr size_t kUFieldNext = 0x60;
+
+using FnSetForcePauseAudio = void(__fastcall*)(void* unused_this, int32_t b_pause);
+
+struct EngineGlobals {
+    TArray<void*>* names = nullptr;
+    TArray<void*>* objects = nullptr;
+    void** world_ptr = nullptr;
+    void* process_event_addr = nullptr;
+    void* is_draw_hud_addr = nullptr;
+    void* world_tick_addr = nullptr;
+    void* calc_scene_view_addr = nullptr;
+    void* exec_set_force_pause_audio_addr = nullptr;
+    FnSetForcePauseAudio set_force_pause_audio = nullptr;
+};
+
+struct ReflectedOffsets {
+    // WorldInfo
+    int wi_players_only_off = -1;
+    uint32_t wi_players_only_mask = 0;
+    int wi_players_only_pending_off = -1;
+    uint32_t wi_players_only_pending_mask = 0;
+    int wi_pauser_off = -1;
+
+    // Actor
+    int actor_location_off = -1;
+    int actor_custom_time_dilation_off = -1;
+    int actor_world_info_off = -1;
+
+    // Camera / PlayerController / Player / HUD
+    int vt_target_off = 0x00;
+    int vt_pov_off = 0x10;
+    int cam_cache_off = -1;        // ACamera::CameraCache (FCameraCacheEntry)
+    int cam_cache_pov_off = 0x04;  // FCameraCacheEntry::POV
+    int cam_vt_off = -1;           // ACamera::ViewTarget (FTViewTarget)
+    int pc_camera_off = -1;        // APlayerController::PlayerCamera
+    int pc_pri_off = -1;           // AController::PlayerReplicationInfo
+    int pc_my_hud_off = -1;        // APlayerController::myHUD
+    int hud_show_hud_off = -1;     // AHUD::bShowHUD
+    uint32_t hud_show_hud_mask = 0;
+    int player_actor_off = 0x68;   // UPlayer::Actor (verified via reflection)
+
+    // Cached FName indices
+    int32_t fname_update_camera = -1;
+    int32_t fname_player_tick = -1;
+    int32_t fname_get_fov_angle = -1;
+    int32_t fname_get_player_view_point = -1;
+    int32_t fname_post_render = -1;
+};
+
+bool locate_engine_globals();
+EngineGlobals& globals();
+const ReflectedOffsets& offsets();
+
+bool is_reflection_ready();
+bool is_reflection_failed();
+void ensure_reflection_ready();
+void reset_runtime_caches();
+
+// FName & UObject reflection primitives
+bool read_fname(const FName& fn, char* out, size_t out_sz);
+int32_t find_fname_index(const char* target);
+
+bool get_obj_name(const void* obj, char* out, size_t out_sz);
+void* get_obj_class(const void* obj);
+void* get_obj_outer(const void* obj);
+uint64_t get_obj_flags(const void* obj);
+bool is_valid_uobject(const void* obj);
+
+void* find_class_by_name(const char* name);
+void* find_struct_by_name(const char* name);
+void* find_property_in_struct(void* ustruct, const char* prop_name);
+int get_prop_offset(void* prop);
+uint32_t get_bool_bitmask(void* prop);
+
+// Live gameplay object tracking & lookup
+void set_last_pc(void* pc);
+void* get_last_pc();
+void set_last_hud(void* hud);
+void* get_last_hud();
+
+void* find_live_world_info();
+void* find_player_replication_info();
+void* find_live_hud();
+
+bool get_actor_location(void* actor, float out_loc[3]);
+
+}  // namespace dod3::ue3

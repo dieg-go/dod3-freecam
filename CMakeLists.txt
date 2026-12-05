@@ -18,7 +18,12 @@ add_library(dod3_freecam SHARED
     src/dllmain.cpp
     src/log.cpp
     src/config.cpp
-    src/ue3.cpp
+    src/ue3/scanner.cpp
+    src/ue3/reflect.cpp
+    src/ue3/time.cpp
+    src/ue3/hud.cpp
+    src/ue3/camera.cpp
+    src/ue3/ue3.cpp
     src/input.cpp
     src/freecam.cpp
 )

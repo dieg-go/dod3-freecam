@@ -36,6 +36,7 @@ struct EngineGlobals {
     void* calc_scene_view_addr = nullptr;
     void* exec_set_force_pause_audio_addr = nullptr;
     FnSetForcePauseAudio set_force_pause_audio = nullptr;
+    int32_t* script_runaway_ptr = nullptr;
 };
 
 struct ReflectedOffsets {

@@ -371,6 +371,37 @@ bool locate_engine_globals()
         log_printf("[ue3] Warning: Failed to locate USqex03GameBGMManagerexecSetForcePauseAudio");
     }
 
+    // 9. GRunaway (UnrealScript runaway-loop counter normally reset each frame inside UWorld::Tick)
+    {
+        const wchar_t* s = L"Runaway loop detected (over %i iterations)";
+        const uint8_t* s_addr = find_bytes(sec_rdata(), s, wcslen(s) * sizeof(wchar_t));
+        const uint8_t* xref = find_lea_xref(s_addr);
+        if (xref && xref > sec_text().start + 0xC0) {
+            const uint8_t* lo = xref - 0xC0;
+            // Match: mov eax, [rip+d1] (8B 05); inc eax (FF C0); mov [rip+d2], eax (89 05)
+            for (const uint8_t* cur = xref - 14; cur >= lo; cur--) {
+                if (cur[0] == 0x8B && cur[1] == 0x05 && cur[6] == 0xFF && cur[7] == 0xC0 && cur[8] == 0x89 &&
+                    cur[9] == 0x05) {
+                    int32_t d1 = 0, d2 = 0;
+                    memcpy(&d1, cur + 2, 4);
+                    memcpy(&d2, cur + 10, 4);
+                    const uint8_t* t1 = cur + 6 + d1;
+                    const uint8_t* t2 = cur + 14 + d2;
+                    if (t1 == t2 && in_data_section(t1)) {
+                        g_globals.script_runaway_ptr = reinterpret_cast<int32_t*>(const_cast<uint8_t*>(t1));
+                        log_printf("[ue3] GRunaway     = %p (RVA 0x%llX)", g_globals.script_runaway_ptr,
+                                   (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.script_runaway_ptr) -
+                                                        img_base));
+                        break;
+                    }
+                }
+            }
+        }
+        if (!g_globals.script_runaway_ptr) {
+            log_printf("[ue3] Warning: Failed to locate GRunaway counter");
+        }
+    }
+
     return true;
 }
 

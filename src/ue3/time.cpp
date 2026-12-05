@@ -111,6 +111,12 @@ void __fastcall hook_world_tick(void* world, int32_t tick_type, float delta_seco
     void** world_ptr = globals().world_ptr;
     if (g_world_frozen.load(std::memory_order_relaxed) &&
         (!world_ptr || !ptr_plausible(*world_ptr) || world == *world_ptr)) {
+        // UWorld::Tick normally resets UnrealScript's runaway-loop counter each frame.
+        // Without this, render-time scripts (e.g. Canvas:Reset) accumulate past 1,000,000
+        // and trigger a fatal "Runaway loop detected" crash after staying frozen for ~1 min.
+        if (int32_t* runaway = globals().script_runaway_ptr) {
+            *runaway = 0;
+        }
         return;
     }
     g_orig_world_tick(world, tick_type, delta_seconds);

@@ -30,4 +30,10 @@ PadSnapshot input_get_pad();
 // Tell the input layer whether Free Cam currently owns all input.
 void input_set_blocking(bool block);
 
+// Called by overlay when its visibility toggles so cursor capture is released/restored.
+void input_on_overlay_visibility_changed(bool visible);
+
+// Thread-local bypass for internal callers (e.g. ImGui_ImplWin32) that call GetKeyState/GetAsyncKeyState.
+void input_set_thread_bypass(bool bypass);
+
 }  // namespace dod3

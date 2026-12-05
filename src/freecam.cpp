@@ -1,6 +1,7 @@
 #include "freecam.h"
 #include "input.h"
 #include "log.h"
+#include "overlay.h"
 #include <windows.h>
 #include <xinput.h>
 #include <math.h>
@@ -209,6 +210,16 @@ void tick()
 
     if (!g_active.load(std::memory_order_relaxed)) {
         edge(kFreeze);
+        return;
+    }
+
+    if (overlay_wants_input()) {
+        int dx = 0, dy = 0;
+        input_take_mouse_delta(&dx, &dy);
+        input_take_wheel_delta();
+        if (g_frozen) {
+            ue3_hold_world_frozen(g_pawn);
+        }
         return;
     }
 

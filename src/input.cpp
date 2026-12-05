@@ -1,5 +1,6 @@
 #include "input.h"
 #include "log.h"
+#include "overlay.h"
 #include <windows.h>
 #include <xinput.h>
 #include <MinHook.h>
@@ -11,6 +12,7 @@ namespace dod3 {
 namespace {
 
 std::atomic<bool> g_blocking{ false };
+thread_local bool tl_bypass = false;
 std::atomic<int> g_mouse_dx{ 0 };
 std::atomic<int> g_mouse_dy{ 0 };
 std::atomic<int> g_wheel_delta{ 0 };
@@ -18,7 +20,8 @@ std::atomic<int> g_wheel_delta{ 0 };
 std::mutex g_pad_mu;
 PadSnapshot g_pad{};
 
-HWND g_game_hwnd = nullptr;
+std::mutex g_wnd_mu;
+std::atomic<HWND> g_game_hwnd{ nullptr };
 WNDPROC g_orig_wndproc = nullptr;
 bool g_raw_mouse_registered = false;
 std::atomic<bool> g_raw_mouse_seen{ false };
@@ -46,6 +49,12 @@ float norm_stick(SHORT v)
     return (float)v / 32768.0f;
 }
 
+bool should_block_game()
+{
+    if (tl_bypass) return false;
+    return g_blocking.load(std::memory_order_relaxed) || overlay_wants_input();
+}
+
 DWORD WINAPI hook_xinput_get_state(DWORD user_idx, XINPUT_STATE* state)
 {
     const DWORD rc = g_orig_xinput_get_state(user_idx, state);
@@ -62,7 +71,7 @@ DWORD WINAPI hook_xinput_get_state(DWORD user_idx, XINPUT_STATE* state)
             std::lock_guard<std::mutex> lk(g_pad_mu);
             g_pad = snap;
         }
-        if (g_blocking.load(std::memory_order_relaxed)) {
+        if (should_block_game()) {
             memset(&state->Gamepad, 0, sizeof(state->Gamepad));
         }
     }
@@ -71,41 +80,43 @@ DWORD WINAPI hook_xinput_get_state(DWORD user_idx, XINPUT_STATE* state)
 
 SHORT WINAPI hook_get_async_key_state(int vkey)
 {
-    if (g_blocking.load(std::memory_order_relaxed)) return 0;
+    if (should_block_game()) return 0;
     return g_orig_get_async_key_state(vkey);
 }
 
 SHORT WINAPI hook_get_key_state(int vkey)
 {
-    if (g_blocking.load(std::memory_order_relaxed)) return 0;
+    if (should_block_game()) return 0;
     return g_orig_get_key_state(vkey);
 }
 
 BOOL WINAPI hook_set_cursor_pos(int x, int y)
 {
-    if (g_blocking.load(std::memory_order_relaxed)) return TRUE;
+    if (should_block_game()) return TRUE;
     return g_orig_set_cursor_pos(x, y);
 }
 
 bool get_window_center(POINT* out)
 {
-    if (!g_game_hwnd || !IsWindow(g_game_hwnd) || !out) return false;
+    HWND hwnd = g_game_hwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd) || !out) return false;
     RECT rc{};
-    if (!GetClientRect(g_game_hwnd, &rc)) return false;
+    if (!GetClientRect(hwnd, &rc)) return false;
     POINT c{ (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2 };
-    if (!ClientToScreen(g_game_hwnd, &c)) return false;
+    if (!ClientToScreen(hwnd, &c)) return false;
     *out = c;
     return true;
 }
 
 bool register_raw_mouse()
 {
-    if (!g_game_hwnd || !IsWindow(g_game_hwnd)) return false;
+    HWND hwnd = g_game_hwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd)) return false;
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01;  // Generic Desktop
     rid.usUsage = 0x02;      // Mouse
     rid.dwFlags = 0;
-    rid.hwndTarget = g_game_hwnd;
+    rid.hwndTarget = hwnd;
     if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
         g_raw_mouse_registered = true;
         return true;
@@ -123,14 +134,15 @@ void drain_mouse_deltas()
 void apply_cursor_capture()
 {
     drain_mouse_deltas();
-    if (!g_game_hwnd || !IsWindow(g_game_hwnd) || IsIconic(g_game_hwnd)) return;
+    HWND hwnd = g_game_hwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return;
 
     RECT rc{};
-    if (GetClientRect(g_game_hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+    if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
         POINT tl{ rc.left, rc.top };
         POINT br{ rc.right, rc.bottom };
-        ClientToScreen(g_game_hwnd, &tl);
-        ClientToScreen(g_game_hwnd, &br);
+        ClientToScreen(hwnd, &tl);
+        ClientToScreen(hwnd, &br);
         RECT clip{ tl.x, tl.y, br.x, br.y };
         ClipCursor(&clip);
     }
@@ -159,11 +171,15 @@ LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     if (msg == WM_SETFOCUS || (msg == WM_ACTIVATEAPP && wp != FALSE) || msg == WM_EXITSIZEMOVE) {
         const LRESULT res = CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
-        if (g_blocking.load(std::memory_order_relaxed) && input_is_focused()) {
+        if (g_blocking.load(std::memory_order_relaxed) && !overlay_wants_input() && input_is_focused()) {
             register_raw_mouse();
             apply_cursor_capture();
         }
         return res;
+    }
+
+    if (overlay_wndproc(hwnd, msg, wp, lp)) {
+        return 0;
     }
 
     if (msg == WM_INPUT) {
@@ -300,11 +316,14 @@ void input_shutdown()
 {
     g_blocking.store(false);
     release_cursor_capture();
-    if (g_game_hwnd && g_orig_wndproc && IsWindow(g_game_hwnd)) {
-        SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+    {
+        std::lock_guard<std::mutex> lk(g_wnd_mu);
+        HWND hwnd = g_game_hwnd.exchange(nullptr, std::memory_order_acq_rel);
+        if (hwnd && g_orig_wndproc && IsWindow(hwnd)) {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+        }
+        g_orig_wndproc = nullptr;
     }
-    g_game_hwnd = nullptr;
-    g_orig_wndproc = nullptr;
 
     if (g_xinput_target) MH_DisableHook(g_xinput_target);
     if (g_get_async_key_state_target) MH_DisableHook(g_get_async_key_state_target);
@@ -314,16 +333,21 @@ void input_shutdown()
 
 void input_poll_window()
 {
-    if (g_game_hwnd && IsWindow(g_game_hwnd)) return;
+    HWND cur = g_game_hwnd.load(std::memory_order_acquire);
+    if (cur && IsWindow(cur)) return;
+
+    std::lock_guard<std::mutex> lk(g_wnd_mu);
+    cur = g_game_hwnd.load(std::memory_order_relaxed);
+    if (cur && IsWindow(cur)) return;
 
     FindWinCtx ctx{ GetCurrentProcessId(), nullptr };
     EnumWindows(enum_windows_cb, reinterpret_cast<LPARAM>(&ctx));
     if (!ctx.best) return;
 
-    g_game_hwnd = ctx.best;
     g_orig_wndproc = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hook_wndproc)));
-    log_printf("[input] Subclassed game HWND=%p", g_game_hwnd);
+        SetWindowLongPtrW(ctx.best, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hook_wndproc)));
+    g_game_hwnd.store(ctx.best, std::memory_order_release);
+    log_printf("[input] Subclassed game HWND=%p", ctx.best);
 
     if (register_raw_mouse()) {
         log_printf("[input] Registered RawInput mouse on game HWND");
@@ -332,7 +356,7 @@ void input_poll_window()
 
 bool input_is_focused()
 {
-    if (!g_game_hwnd) return true;
+    if (!g_game_hwnd.load(std::memory_order_acquire)) return true;
     HWND fg = GetForegroundWindow();
     if (!fg) return false;
     DWORD fg_pid = 0;
@@ -354,7 +378,7 @@ void input_take_mouse_delta(int* out_dx, int* out_dy)
 
     // Fallback to GetCursorPos center-warp if RawInput isn't delivering WM_INPUT
     if (!g_raw_mouse_seen.load(std::memory_order_relaxed) &&
-        g_blocking.load(std::memory_order_relaxed) && input_is_focused()) {
+        g_blocking.load(std::memory_order_relaxed) && !overlay_wants_input() && input_is_focused()) {
         POINT center{};
         if (get_window_center(&center)) {
             POINT cur{};
@@ -413,8 +437,8 @@ void input_set_blocking(bool block)
         g_raw_mouse_seen.store(false, std::memory_order_relaxed);
         register_raw_mouse();
 
-        // Drain stale deltas and clip/center cursor if the game window is focused
-        if (input_is_focused()) {
+        // Drain stale deltas and clip/center cursor if the game window is focused and overlay is closed
+        if (input_is_focused() && !overlay_wants_input()) {
             apply_cursor_capture();
         } else {
             drain_mouse_deltas();
@@ -422,6 +446,21 @@ void input_set_blocking(bool block)
     } else if (!block && prev) {
         release_cursor_capture();
     }
+}
+
+void input_on_overlay_visibility_changed(bool visible)
+{
+    if (visible) {
+        release_cursor_capture();
+    } else if (g_blocking.load(std::memory_order_relaxed) && input_is_focused()) {
+        register_raw_mouse();
+        apply_cursor_capture();
+    }
+}
+
+void input_set_thread_bypass(bool bypass)
+{
+    tl_bypass = bypass;
 }
 
 }  // namespace dod3

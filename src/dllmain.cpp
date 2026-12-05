@@ -1,15 +1,36 @@
 #include <windows.h>
 #include <MinHook.h>
+#include <imgui.h>
 #include <string>
 #include "config.h"
 #include "freecam.h"
 #include "input.h"
 #include "log.h"
+#include "overlay.h"
 #include "ue3.h"
 
 namespace {
 
 HMODULE g_self_module = nullptr;
+
+void draw_photomode_overlay()
+{
+    ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(320.0f, 0.0f), ImGuiCond_FirstUseEver);
+
+    bool open = true;
+    if (ImGui::Begin("Photo Mode", &open)) {
+        ImGui::TextUnformatted("ImGui DX11 overlay active.");
+        ImGui::Separator();
+        ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
+        ImGui::TextUnformatted("Press F6 to toggle this panel.");
+    }
+    ImGui::End();
+
+    if (!open) {
+        dod3::overlay_set_visible(false);
+    }
+}
 
 std::wstring get_module_dir(HMODULE mod)
 {
@@ -46,6 +67,12 @@ DWORD WINAPI init_thread(LPVOID)
         return 1;
     }
 
+    dod3::overlay_set_draw_callback(&draw_photomode_overlay);
+    dod3::overlay_set_toggle_key(VK_F6);
+    if (!dod3::overlay_init()) {
+        dod3::log_printf("[main] overlay_init failed (continuing without ImGui overlay)");
+    }
+
     dod3::log_printf("[main] dod3_freecam.asi initialized successfully!");
     return 0;
 }
@@ -64,6 +91,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpvReserved)
         // other threads may already be gone while holding CRT/mutex locks, and
         // MinHook/WndProc cleanup under the loader lock can deadlock or crash.
         if (lpvReserved != nullptr) return TRUE;
+        dod3::overlay_shutdown();
         dod3::freecam_shutdown();
         dod3::ue3_shutdown();
         dod3::input_shutdown();

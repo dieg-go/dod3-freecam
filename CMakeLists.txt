@@ -42,6 +42,7 @@ add_library(dod3_freecam SHARED
     src/input.cpp
     src/freecam.cpp
     src/overlay.cpp
+    src/photomode_ui.cpp
 )
 target_include_directories(dod3_freecam PRIVATE src)
 target_link_libraries(dod3_freecam PRIVATE minhook imgui user32 xinput9_1_0 d3d11 dxgi)

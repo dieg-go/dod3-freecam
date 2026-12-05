@@ -25,6 +25,7 @@ bool input_key_down(int vk);
 
 void input_take_mouse_delta(int* out_dx, int* out_dy);
 int input_take_wheel_delta();
+void input_set_cursor_pos(int x, int y);
 PadSnapshot input_get_pad();
 
 // Tell the input layer whether Free Cam currently owns all input.

@@ -178,10 +178,6 @@ LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return res;
     }
 
-    if (overlay_wndproc(hwnd, msg, wp, lp)) {
-        return 0;
-    }
-
     if (msg == WM_INPUT) {
         UINT sz = 0;
         if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER)) == 0 &&
@@ -206,9 +202,25 @@ LRESULT CALLBACK hook_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
         }
-        if (g_blocking.load(std::memory_order_relaxed)) {
+        if (g_blocking.load(std::memory_order_relaxed) || overlay_wants_input()) {
             return 0;
         }
+    }
+
+    if (msg == WM_MOUSEWHEEL) {
+        if (!overlay_wants_mouse()) {
+            const SHORT wd = GET_WHEEL_DELTA_WPARAM(wp);
+            if (!g_raw_mouse_seen.load(std::memory_order_relaxed)) {
+                g_wheel_delta.fetch_add((int)(wd / WHEEL_DELTA), std::memory_order_relaxed);
+            }
+            if (g_blocking.load(std::memory_order_relaxed) || overlay_wants_input()) {
+                return 0;
+            }
+        }
+    }
+
+    if (overlay_wndproc(hwnd, msg, wp, lp)) {
+        return 0;
     }
 
     if (msg == WM_MOUSEWHEEL) {
@@ -404,6 +416,12 @@ void input_take_mouse_delta(int* out_dx, int* out_dy)
 int input_take_wheel_delta()
 {
     return g_wheel_delta.exchange(0, std::memory_order_relaxed);
+}
+
+void input_set_cursor_pos(int x, int y)
+{
+    if (g_orig_set_cursor_pos) g_orig_set_cursor_pos(x, y);
+    else SetCursorPos(x, y);
 }
 
 PadSnapshot input_get_pad()

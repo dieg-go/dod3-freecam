@@ -32,9 +32,10 @@ std::mutex g_mu;
 std::atomic<bool> g_visible{ false };
 std::atomic<bool> g_imgui_ready{ false };
 std::atomic<bool> g_shutting_down{ false };
-std::atomic<int> g_toggle_vk{ 0 };
+std::atomic<bool> g_want_capture_mouse{ false };
+std::atomic<bool> g_want_text_input{ false };
 std::atomic<OverlayDrawCallback> g_draw_cb{ nullptr };
-bool g_toggle_held = false;
+std::atomic<OverlayPollCallback> g_poll_cb{ nullptr };
 
 IDXGISwapChain* g_swap_chain = nullptr;
 ID3D11Device* g_device = nullptr;
@@ -186,15 +187,8 @@ bool init_imgui_locked(IDXGISwapChain* swap_chain)
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags)
 {
     if (!g_shutting_down.load(std::memory_order_acquire)) {
-        const int toggle_vk = g_toggle_vk.load(std::memory_order_relaxed);
-        if (toggle_vk > 0 && input_is_focused()) {
-            const bool down = input_key_down(toggle_vk);
-            if (down && !g_toggle_held) {
-                overlay_set_visible(!overlay_is_visible());
-            }
-            g_toggle_held = down;
-        } else {
-            g_toggle_held = false;
+        if (const OverlayPollCallback poll_cb = g_poll_cb.load(std::memory_order_acquire)) {
+            poll_cb();
         }
     }
 
@@ -277,6 +271,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain* swap_chain, UINT sync_int
                 if (const OverlayDrawCallback cb = g_draw_cb.load(std::memory_order_acquire)) {
                     cb();
                 }
+
+                g_want_capture_mouse.store(io.WantCaptureMouse, std::memory_order_relaxed);
+                g_want_text_input.store(io.WantTextInput, std::memory_order_relaxed);
 
                 ImGui::Render();
 
@@ -426,9 +423,18 @@ void overlay_set_draw_callback(OverlayDrawCallback cb)
     g_draw_cb.store(cb, std::memory_order_release);
 }
 
+void overlay_set_poll_callback(OverlayPollCallback cb)
+{
+    g_poll_cb.store(cb, std::memory_order_release);
+}
+
 void overlay_set_visible(bool visible)
 {
     const bool prev = g_visible.exchange(visible, std::memory_order_acq_rel);
+    if (!visible) {
+        g_want_capture_mouse.store(false, std::memory_order_relaxed);
+        g_want_text_input.store(false, std::memory_order_relaxed);
+    }
     if (prev != visible) {
         input_on_overlay_visibility_changed(visible);
         log_printf("[overlay] %s", visible ? "visible" : "hidden");
@@ -440,14 +446,19 @@ bool overlay_is_visible()
     return g_visible.load(std::memory_order_acquire);
 }
 
-void overlay_set_toggle_key(int vk)
-{
-    g_toggle_vk.store(vk, std::memory_order_relaxed);
-}
-
 bool overlay_wants_input()
 {
     return g_visible.load(std::memory_order_acquire);
+}
+
+bool overlay_wants_mouse()
+{
+    return g_visible.load(std::memory_order_acquire) && g_want_capture_mouse.load(std::memory_order_relaxed);
+}
+
+bool overlay_wants_text_input()
+{
+    return g_visible.load(std::memory_order_acquire) && g_want_text_input.load(std::memory_order_relaxed);
 }
 
 bool overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)

@@ -19,7 +19,7 @@ const char* const kBindName[kBinds] = {
 };
 
 const char* const kBindDefaults[kBinds] = {
-    "F5", "F8", "F7", "R", "W", "S", "A", "D", "E", "Q", "Z", "X", "LShift", "LCtrl", "Minus", "Equals",
+    "6", "8", "7", "R", "W", "S", "A", "D", "E", "Q", "Z", "X", "LShift", "LCtrl", "Minus", "Equals",
 };
 
 std::string trim(const std::string& s)

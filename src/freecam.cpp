@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <atomic>
+#include <mutex>
 
 namespace dod3 {
 
@@ -25,15 +26,20 @@ constexpr float kPitchLimit = 89.0f;
 constexpr float kPadDeadZone = 0.14f;
 
 FreeCamConfig g_cfg{};
+std::mutex g_state_mu;
 
 std::atomic<bool> g_active{ false };
 std::atomic<bool> g_hud_hidden{ false };
 
 bool g_wanted = false;
 bool g_frozen = false;
+int g_req_active = -1;  // -1 = none, 0 = off, 1 = on
+int g_req_freeze = -1;  // -1 = none, 0 = off, 1 = on
+bool g_req_reset = false;
 bool g_focused_now = true;
-bool g_combo_last = false;
 bool g_held[kBinds] = {};
+bool g_rmb_dragging = false;
+POINT g_rmb_anchor{};
 
 float g_speed = 600.0f;
 float g_loc[3] = {};
@@ -184,56 +190,104 @@ void tick()
     if (dt > 0.1f) dt = 0.1f;
 
     const bool focused = input_is_focused();
-    g_focused_now = focused;
+    const bool kb_ok = focused && !overlay_wants_text_input();
+    g_focused_now = kb_ok;
 
     const PadSnapshot pad = focused ? input_get_pad() : PadSnapshot{};
 
-    // Controller toggle: LB (L1) + D-Pad Left
-    const uint16_t kComboMask = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_DPAD_LEFT;
-    const bool combo = (pad.buttons & kComboMask) == kComboMask;
-    const bool combo_edge = combo && !g_combo_last;
-    g_combo_last = combo;
-
-    if (g_cfg.enabled && ((focused && edge(kToggle)) || combo_edge)) {
-        if (g_active.load(std::memory_order_relaxed)) {
-            set_active(false);
+    // Apply any pending UI requests safely on the game thread
+    if (g_req_active >= 0) {
+        const bool want = (g_req_active != 0);
+        g_req_active = -1;
+        if (want) {
+            if (!g_active.load(std::memory_order_relaxed)) {
+                g_wanted = true;
+            }
         } else {
-            g_wanted = !g_wanted;
+            if (g_active.load(std::memory_order_relaxed)) {
+                set_active(false);
+            } else {
+                g_wanted = false;
+            }
         }
     }
 
-    if (focused && edge(kHud)) {
+    if (g_req_freeze >= 0) {
+        const bool want = (g_req_freeze != 0);
+        g_req_freeze = -1;
+        if (want != g_frozen && ue3_set_world_frozen(want, g_pawn)) {
+            g_frozen = want;
+        }
+    }
+
+    if (g_req_reset) {
+        g_req_reset = false;
+        if (g_active.load(std::memory_order_relaxed)) {
+            reset_camera_pose();
+        }
+    }
+
+    if (kb_ok && edge(kHud)) {
         const bool next = !g_hud_hidden.load(std::memory_order_relaxed);
         g_hud_hidden.store(next, std::memory_order_relaxed);
         log_printf("[freecam] HUD %s", next ? "hidden" : "shown");
     }
 
-    if (!g_active.load(std::memory_order_relaxed)) {
-        edge(kFreeze);
-        return;
-    }
-
-    if (overlay_wants_input()) {
-        int dx = 0, dy = 0;
-        input_take_mouse_delta(&dx, &dy);
-        input_take_wheel_delta();
-        if (g_frozen) {
-            ue3_hold_world_frozen(g_pawn);
-        }
-        return;
-    }
-
-    if (focused && edge(kFreeze)) {
+    if (kb_ok && edge(kFreeze)) {
         const bool want_freeze = !g_frozen;
         if (ue3_set_world_frozen(want_freeze, g_pawn)) {
             g_frozen = want_freeze;
         }
     }
 
+    if (!g_active.load(std::memory_order_relaxed)) {
+        g_rmb_dragging = false;
+        if (g_frozen) {
+            ue3_hold_world_frozen(g_pawn);
+        }
+        return;
+    }
+
+    const bool ui_open = overlay_is_visible();
+    const bool ui_mouse = overlay_wants_mouse();
+
     // Look (Mouse + Right Stick)
+    // When the Photo Mode panel is open, hold Right Mouse Button outside the panel to mouse-look.
     int mdx = 0, mdy = 0;
     input_take_mouse_delta(&mdx, &mdy);
-    if (focused && g_cfg.mouse_look) {
+    bool apply_mouse_look = false;
+    if (!ui_open) {
+        g_rmb_dragging = false;
+        apply_mouse_look = focused && g_cfg.mouse_look;
+    } else {
+        const bool rmb_down = focused && g_cfg.mouse_look && input_key_down(VK_RBUTTON);
+        if (!g_rmb_dragging) {
+            if (rmb_down && !ui_mouse && GetCursorPos(&g_rmb_anchor)) {
+                g_rmb_dragging = true;
+            }
+            mdx = 0;
+            mdy = 0;
+        } else if (!rmb_down) {
+            g_rmb_dragging = false;
+            mdx = 0;
+            mdy = 0;
+        } else {
+            POINT cur{};
+            if (GetCursorPos(&cur)) {
+                const int cdx = cur.x - g_rmb_anchor.x;
+                const int cdy = cur.y - g_rmb_anchor.y;
+                if (cur.x != g_rmb_anchor.x || cur.y != g_rmb_anchor.y) {
+                    input_set_cursor_pos(g_rmb_anchor.x, g_rmb_anchor.y);
+                }
+                if (mdx == 0 && mdy == 0) {
+                    mdx = cdx;
+                    mdy = cdy;
+                }
+            }
+            apply_mouse_look = true;
+        }
+    }
+    if (apply_mouse_look) {
         g_target_yaw = wrap_degrees(g_target_yaw + (float)mdx * g_cfg.sens * kDegreesPerCount);
         g_target_pitch = clampf(g_target_pitch - (float)mdy * g_cfg.sens * kDegreesPerCount, -kPitchLimit, kPitchLimit);
     }
@@ -270,9 +324,9 @@ void tick()
     // Reset (R)
     if (edge(kReset)) reset_camera_pose();
 
-    // Mouse Wheel speed adjustment
+    // Mouse Wheel speed adjustment (skip while hovering an ImGui window so scrolling works)
     const int wheel = input_take_wheel_delta();
-    if (focused && wheel != 0) {
+    if (focused && (!ui_open || !ui_mouse) && wheel != 0) {
         g_speed = clampf(g_speed * powf(1.15f, (float)wheel), kSpeedMin, kSpeedMax);
     }
 
@@ -330,6 +384,7 @@ void tick()
 
 void freecam_init(const FreeCamConfig& cfg)
 {
+    std::lock_guard<std::mutex> lk(g_state_mu);
     g_cfg = cfg;
     g_speed = cfg.speed;
     log_printf("[freecam] Ready: %s=Toggle, %s=HUD, %s=Freeze, %s=Reset (enabled=%d, cutscenes=%d)",
@@ -339,11 +394,13 @@ void freecam_init(const FreeCamConfig& cfg)
 
 void freecam_shutdown()
 {
+    std::lock_guard<std::mutex> lk(g_state_mu);
     set_active(false);
 }
 
 bool freecam_on_pov(bool is_gameplay, void* pawn, FreeCamPov* pov)
 {
+    std::lock_guard<std::mutex> lk(g_state_mu);
     if (!g_cfg.enabled || !pov) return false;
     g_pawn = pawn;
     tick();
@@ -376,6 +433,86 @@ bool freecam_on_pov(bool is_gameplay, void* pawn, FreeCamPov* pov)
 bool freecam_is_hud_hidden()
 {
     return g_cfg.enabled && g_hud_hidden.load(std::memory_order_relaxed);
+}
+
+FreeCamUiState freecam_get_ui_state()
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    FreeCamUiState s{};
+    s.active = g_active.load(std::memory_order_relaxed);
+    s.frozen = g_frozen;
+    s.hud_hidden = g_hud_hidden.load(std::memory_order_relaxed);
+    for (int i = 0; i < 3; i++) s.loc[i] = g_loc[i];
+    s.pitch = g_pitch;
+    s.yaw = g_yaw;
+    s.roll = g_roll;
+    s.fov = g_fov;
+    s.speed = g_speed;
+    s.sens = g_cfg.sens;
+    s.smooth = g_cfg.smooth;
+    s.accel = g_cfg.accel;
+    s.fov_step = g_cfg.fov_step;
+    for (int i = 0; i < kBinds; i++) s.bind_raw[i] = g_cfg.bind_raw[i];
+    return s;
+}
+
+void freecam_ui_set_active(bool on)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    g_req_active = on ? 1 : 0;
+}
+
+void freecam_ui_set_frozen(bool on)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    g_req_freeze = on ? 1 : 0;
+}
+
+void freecam_ui_set_hud_hidden(bool hidden)
+{
+    g_hud_hidden.store(hidden, std::memory_order_relaxed);
+    log_printf("[freecam] HUD %s", hidden ? "hidden" : "shown");
+}
+
+void freecam_ui_reset_pose()
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    g_req_reset = true;
+}
+
+void freecam_ui_set_pose(const float loc[3], float pitch, float yaw, float roll)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    if (loc) {
+        for (int i = 0; i < 3; i++) {
+            g_loc[i] = loc[i];
+            g_vel[i] = 0.0f;
+        }
+    }
+    g_pitch = g_target_pitch = clampf(pitch, -kPitchLimit, kPitchLimit);
+    g_yaw = g_target_yaw = wrap_degrees(yaw);
+    g_roll = wrap_degrees(roll);
+}
+
+void freecam_ui_set_fov(float fov)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    g_fov = clampf(fov, kFovMin, kFovMax);
+}
+
+void freecam_ui_set_speed(float speed)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    g_speed = clampf(speed, kSpeedMin, kSpeedMax);
+}
+
+void freecam_ui_set_tuning(float sens, float smooth, float accel, float fov_step)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    g_cfg.sens = clampf(sens, 0.05f, 10.0f);
+    g_cfg.smooth = clampf(smooth, 0.0f, 1.0f);
+    g_cfg.accel = clampf(accel, 0.5f, 60.0f);
+    g_cfg.fov_step = clampf(fov_step, 0.5f, 20.0f);
 }
 
 }  // namespace dod3

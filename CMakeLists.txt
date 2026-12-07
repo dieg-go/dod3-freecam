@@ -38,6 +38,8 @@ add_library(dod3_freecam SHARED
     src/ue3/time.cpp
     src/ue3/hud.cpp
     src/ue3/camera.cpp
+    src/ue3/facefx_loader.cpp
+    src/ue3/face.cpp
     src/ue3/ue3.cpp
     src/input.cpp
     src/freecam.cpp

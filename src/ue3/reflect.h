@@ -24,7 +24,13 @@ constexpr size_t kUObjName = 0x48;
 constexpr size_t kUObjClass = 0x50;
 constexpr size_t kUFieldNext = 0x60;
 
+struct FMatrix {
+    float M[4][4];
+};
+
 using FnSetForcePauseAudio = void(__fastcall*)(void* unused_this, int32_t b_pause);
+using FnForceSkelUpdate = void(__fastcall*)(void* skel_mesh_comp);
+using FnGetBoneMatrix = FMatrix*(__fastcall*)(void* skel_mesh_comp, FMatrix* out_matrix, int32_t bone_index);
 
 struct EngineGlobals {
     TArray<void*>* names = nullptr;
@@ -37,6 +43,15 @@ struct EngineGlobals {
     void* exec_set_force_pause_audio_addr = nullptr;
     FnSetForcePauseAudio set_force_pause_audio = nullptr;
     int32_t* script_runaway_ptr = nullptr;
+
+    // Face / skeletal mesh & morph hooks
+    FnForceSkelUpdate force_skel_update = nullptr;
+    FnGetBoneMatrix get_bone_matrix = nullptr;
+    void* anim_tree_get_active_morphs_addr = nullptr;
+    void** gmalloc_ptr = nullptr;
+    int skel_mesh_ref_skeleton_off = -1;
+    int anim_node_get_bone_atoms_vtoff = -1;
+    int morph_node_get_active_morphs_vtoff = -1;
 };
 
 struct ReflectedOffsets {
@@ -61,9 +76,22 @@ struct ReflectedOffsets {
     int pc_camera_off = -1;        // APlayerController::PlayerCamera
     int pc_pri_off = -1;           // AController::PlayerReplicationInfo
     int pc_my_hud_off = -1;        // APlayerController::myHUD
+    int pc_pawn_off = -1;          // AController::Pawn
+    int pc_ack_pawn_off = -1;      // APlayerController::AcknowledgedPawn
     int hud_show_hud_off = -1;     // AHUD::bShowHUD
     uint32_t hud_show_hud_mask = 0;
     int player_actor_off = 0x68;   // UPlayer::Actor (verified via reflection)
+
+    // Pawn / SkeletalMesh / Morphs / FaceFX (for Photo Mode Face)
+    int pawn_mesh_off = -1;                  // APawn::Mesh
+    int skel_comp_mesh_off = -1;             // USkeletalMeshComponent::SkeletalMesh
+    int skel_comp_anims_off = -1;            // USkeletalMeshComponent::Animations
+    int skel_comp_morph_sets_off = -1;       // USkeletalMeshComponent::MorphSets
+    int skel_mesh_facefx_asset_off = -1;     // USkeletalMesh::FaceFXAsset
+    int facefx_raw_actor_bytes_off = -1;     // UFaceFXAsset::RawFaceFXActorBytes
+    int anim_tree_root_morph_nodes_off = -1; // UAnimTree::RootMorphNodes
+    int morph_set_targets_off = -1;          // UMorphTargetSet::Targets
+    int morph_set_base_mesh_off = -1;        // UMorphTargetSet::BaseSkelMesh
 
     // Cached FName indices
     int32_t fname_update_camera = -1;
@@ -107,6 +135,7 @@ void* get_last_hud();
 void* find_live_world_info();
 void* find_player_replication_info();
 void* find_live_hud();
+void* find_player_pawn();
 
 bool get_actor_location(void* actor, float out_loc[3]);
 

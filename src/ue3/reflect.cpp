@@ -178,6 +178,38 @@ void run_reflection_discovery_impl()
         if (void* p = find_property_in_struct(cls_pc, "PlayerReplicationInfo"))
             g_offsets.pc_pri_off = get_prop_offset(p);
         if (void* p = find_property_in_struct(cls_pc, "myHUD")) g_offsets.pc_my_hud_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_pc, "Pawn")) g_offsets.pc_pawn_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_pc, "AcknowledgedPawn"))
+            g_offsets.pc_ack_pawn_off = get_prop_offset(p);
+    }
+    if (void* cls_pawn = find_class_by_name("Pawn")) {
+        if (void* p = find_property_in_struct(cls_pawn, "Mesh")) g_offsets.pawn_mesh_off = get_prop_offset(p);
+    }
+    if (void* cls_smc = find_class_by_name("SkeletalMeshComponent")) {
+        if (void* p = find_property_in_struct(cls_smc, "SkeletalMesh"))
+            g_offsets.skel_comp_mesh_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_smc, "Animations"))
+            g_offsets.skel_comp_anims_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_smc, "MorphSets"))
+            g_offsets.skel_comp_morph_sets_off = get_prop_offset(p);
+    }
+    if (void* cls_sm = find_class_by_name("SkeletalMesh")) {
+        if (void* p = find_property_in_struct(cls_sm, "FaceFXAsset"))
+            g_offsets.skel_mesh_facefx_asset_off = get_prop_offset(p);
+    }
+    if (void* cls_ffx = find_class_by_name("FaceFXAsset")) {
+        if (void* p = find_property_in_struct(cls_ffx, "RawFaceFXActorBytes"))
+            g_offsets.facefx_raw_actor_bytes_off = get_prop_offset(p);
+    }
+    if (void* cls_at = find_class_by_name("AnimTree")) {
+        if (void* p = find_property_in_struct(cls_at, "RootMorphNodes"))
+            g_offsets.anim_tree_root_morph_nodes_off = get_prop_offset(p);
+    }
+    if (void* cls_mts = find_class_by_name("MorphTargetSet")) {
+        if (void* p = find_property_in_struct(cls_mts, "Targets"))
+            g_offsets.morph_set_targets_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_mts, "BaseSkelMesh"))
+            g_offsets.morph_set_base_mesh_off = get_prop_offset(p);
     }
     if (void* cls_hud = find_class_by_name("HUD")) {
         if (void* p = find_property_in_struct(cls_hud, "bShowHUD")) {
@@ -247,6 +279,13 @@ void run_reflection_discovery_impl()
     log_printf("[ue3] Camera: CameraCache=+0x%X (POV=+0x%X) ViewTarget=+0x%X (Target=+0x%X POV=+0x%X)",
                g_offsets.cam_cache_off, g_offsets.cam_cache_pov_off, g_offsets.cam_vt_off, g_offsets.vt_target_off,
                g_offsets.vt_pov_off);
+    log_printf("[ue3] Face/Skel: Pawn::Mesh=+0x%X SkelMesh=+0x%X Anims=+0x%X MorphSets=+0x%X FaceFX=+0x%X "
+               "RawFFX=+0x%X RootMorphNodes=+0x%X Targets=+0x%X BaseSkelMesh=+0x%X RefSkel=+0x%X",
+               g_offsets.pawn_mesh_off, g_offsets.skel_comp_mesh_off, g_offsets.skel_comp_anims_off,
+               g_offsets.skel_comp_morph_sets_off, g_offsets.skel_mesh_facefx_asset_off,
+               g_offsets.facefx_raw_actor_bytes_off, g_offsets.anim_tree_root_morph_nodes_off,
+               g_offsets.morph_set_targets_off, g_offsets.morph_set_base_mesh_off,
+               g_globals.skel_mesh_ref_skeleton_off);
     log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d PostRender=%d",
                g_offsets.fname_update_camera, g_offsets.fname_player_tick, g_offsets.fname_get_fov_angle,
                g_offsets.fname_get_player_view_point, g_offsets.fname_post_render);
@@ -400,6 +439,180 @@ bool locate_engine_globals()
         if (!g_globals.script_runaway_ptr) {
             log_printf("[ue3] Warning: Failed to locate GRunaway counter");
         }
+    }
+
+    // 10. SkeletalMeshComponent::ForceSkelUpdate, GetBoneMatrix, RefSkeleton, GMalloc,
+    //     UAnimTree::GetActiveMorphs, and GetBoneAtoms / GetActiveMorphs vtable offsets (for Photo Mode Face)
+    {
+        // 10a. ForceSkelUpdate via USkeletalMeshComponentexecForceSkelUpdate tail jmp (E9 rel32)
+        if (void* ex_fsu = find_native_exec("USkeletalMeshComponentexecForceSkelUpdate")) {
+            const auto* code = reinterpret_cast<const uint8_t*>(ex_fsu);
+            for (size_t i = 0; i + 5 <= 0x60; i++) {
+                if (code[i] == 0xE9) {
+                    int32_t rel = 0;
+                    memcpy(&rel, code + i + 1, 4);
+                    const uint8_t* tgt = code + i + 5 + rel;
+                    if (in_text_section(tgt)) {
+                        g_globals.force_skel_update = reinterpret_cast<FnForceSkelUpdate>(const_cast<uint8_t*>(tgt));
+                        log_printf("[ue3] ForceSkelUpd = %p (RVA 0x%llX)", tgt,
+                                   (unsigned long long)(reinterpret_cast<uintptr_t>(tgt) - img_base));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 10b. GetBoneMatrix via USkeletalMeshComponentexecGetBoneMatrix call before movaps xmm0, [rax] (0F 28 00)
+        if (void* ex_gbm = find_native_exec("USkeletalMeshComponentexecGetBoneMatrix")) {
+            const auto* code = reinterpret_cast<const uint8_t*>(ex_gbm);
+            for (size_t i = 0x10; i + 3 <= 0x100; i++) {
+                if (code[i] == 0x0F && code[i + 1] == 0x28 && code[i + 2] == 0x00) {
+                    const size_t lo = i > 0x30 ? i - 0x30 : 0;
+                    for (size_t j = i - 5; j >= lo; j--) {
+                        if (code[j] == 0xE8) {
+                            int32_t rel = 0;
+                            memcpy(&rel, code + j + 1, 4);
+                            const uint8_t* tgt = code + j + 5 + rel;
+                            if (in_text_section(tgt)) {
+                                g_globals.get_bone_matrix =
+                                    reinterpret_cast<FnGetBoneMatrix>(const_cast<uint8_t*>(tgt));
+                                log_printf("[ue3] GetBoneMat   = %p (RVA 0x%llX)", tgt,
+                                           (unsigned long long)(reinterpret_cast<uintptr_t>(tgt) - img_base));
+                                break;
+                            }
+                        }
+                        if (j == 0) break;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 10c. USkeletalMesh::RefSkeleton offset via USkeletalMeshComponentexecGetBoneName (add rcx, [rdi+disp32])
+        if (void* ex_gbn = find_native_exec("USkeletalMeshComponentexecGetBoneName")) {
+            const auto* code = reinterpret_cast<const uint8_t*>(ex_gbn);
+            for (size_t i = 0; i + 7 <= 0x140; i++) {
+                if (code[i] == 0x48 && code[i + 1] == 0x03 && code[i + 2] == 0x8F) {
+                    int32_t disp = 0;
+                    memcpy(&disp, code + i + 3, 4);
+                    if (disp > 0x60 && disp < 0x300) {
+                        g_globals.skel_mesh_ref_skeleton_off = disp;
+                        break;
+                    }
+                }
+            }
+        }
+        if (g_globals.skel_mesh_ref_skeleton_off < 0) {
+            g_globals.skel_mesh_ref_skeleton_off = 0xE4;
+        }
+
+        // 10d. From ForceSkelUpdate, follow UpdateActiveMorphs & UpdateSkelPose to find GMalloc,
+        //      UAnimTree::GetActiveMorphs, and GetBoneAtoms / GetActiveMorphs vtable offsets.
+        if (g_globals.force_skel_update) {
+            const auto* fsu = reinterpret_cast<const uint8_t*>(g_globals.force_skel_update);
+            const uint8_t pat_uam[] = { 0x0F, 0x57, 0xC9, 0x48, 0x8B, 0xCB, 0xE8 };
+            const uint8_t* uam = nullptr;
+            int uam_hits = 0;
+            for (size_t i = 0; i + sizeof(pat_uam) + 4 <= 0x180; i++) {
+                if (memcmp(fsu + i, pat_uam, sizeof(pat_uam)) == 0) {
+                    uam_hits++;
+                    if (uam_hits == 2) {
+                        int32_t rel = 0;
+                        memcpy(&rel, fsu + i + sizeof(pat_uam), 4);
+                        const uint8_t* tgt = fsu + i + sizeof(pat_uam) + 4 + rel;
+                        if (in_text_section(tgt)) uam = tgt;
+                        break;
+                    }
+                }
+            }
+
+            const uint8_t pat_usp[] = { 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xCB, 0x0F, 0x57, 0xC9, 0xE8 };
+            const uint8_t* usp = nullptr;
+            for (size_t i = 0; i + sizeof(pat_usp) + 4 <= 0x180; i++) {
+                if (memcmp(fsu + i, pat_usp, sizeof(pat_usp)) == 0) {
+                    int32_t rel = 0;
+                    memcpy(&rel, fsu + i + sizeof(pat_usp), 4);
+                    const uint8_t* tgt = fsu + i + sizeof(pat_usp) + 4 + rel;
+                    if (in_text_section(tgt)) usp = tgt;
+                    break;
+                }
+            }
+
+            if (uam) {
+                for (size_t i = 0; i + 28 <= 0x220; i++) {
+                    if (!g_globals.gmalloc_ptr && uam[i] == 0x48 && uam[i + 1] == 0x8B && uam[i + 2] == 0x0D &&
+                        uam[i + 7] == 0x48 && uam[i + 8] == 0x8B && uam[i + 9] == 0x01) {
+                        bool has_realloc = false;
+                        for (size_t k = i + 10; k + 3 <= i + 28; k++) {
+                            if (uam[k] == 0xFF && uam[k + 1] == 0x50 && uam[k + 2] == 0x18) {
+                                has_realloc = true;
+                                break;
+                            }
+                        }
+                        if (has_realloc) {
+                            int32_t disp = 0;
+                            memcpy(&disp, uam + i + 3, 4);
+                            const uint8_t* gm = uam + i + 7 + disp;
+                            if (in_data_section(gm)) {
+                                g_globals.gmalloc_ptr = reinterpret_cast<void**>(const_cast<uint8_t*>(gm));
+                                log_printf("[ue3] GMalloc      = %p (RVA 0x%llX)", gm,
+                                           (unsigned long long)(reinterpret_cast<uintptr_t>(gm) - img_base));
+                            }
+                        }
+                    }
+                    if (!g_globals.anim_tree_get_active_morphs_addr && uam[i] == 0x48 && uam[i + 1] == 0x8B &&
+                        uam[i + 2] == 0xC8 && uam[i + 3] == 0xE8) {
+                        int32_t rel = 0;
+                        memcpy(&rel, uam + i + 4, 4);
+                        const uint8_t* tgt = uam + i + 8 + rel;
+                        if (in_text_section(tgt)) {
+                            g_globals.anim_tree_get_active_morphs_addr = const_cast<uint8_t*>(tgt);
+                            log_printf("[ue3] GetActMorphs = %p (RVA 0x%llX)", tgt,
+                                       (unsigned long long)(reinterpret_cast<uintptr_t>(tgt) - img_base));
+                        }
+                    }
+                }
+            }
+
+            if (g_globals.anim_tree_get_active_morphs_addr) {
+                const auto* gam = reinterpret_cast<const uint8_t*>(g_globals.anim_tree_get_active_morphs_addr);
+                for (size_t i = 0; i + 6 <= 0x160; i++) {
+                    if (gam[i] == 0xFF && gam[i + 1] == 0x90) {
+                        uint32_t disp = 0;
+                        memcpy(&disp, gam + i + 2, 4);
+                        if (disp >= 0x100 && disp <= 0x800 && (disp & 7) == 0) {
+                            g_globals.morph_node_get_active_morphs_vtoff = (int)disp;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (usp) {
+                const uint8_t pat_anims[] = { 0x48, 0x8B, 0x8E, 0x50, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x01 };
+                for (size_t i = 0; i + sizeof(pat_anims) + 0x40 <= 0xE00; i++) {
+                    if (memcmp(usp + i, pat_anims, sizeof(pat_anims)) == 0) {
+                        for (size_t k = i + sizeof(pat_anims); k + 6 <= i + sizeof(pat_anims) + 0x40; k++) {
+                            if (usp[k] == 0xFF && usp[k + 1] == 0x90) {
+                                uint32_t disp = 0;
+                                memcpy(&disp, usp + k + 2, 4);
+                                if (disp >= 0x100 && disp <= 0x800 && (disp & 7) == 0) {
+                                    g_globals.anim_node_get_bone_atoms_vtoff = (int)disp;
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (g_globals.anim_node_get_bone_atoms_vtoff < 0) g_globals.anim_node_get_bone_atoms_vtoff = 0x300;
+        if (g_globals.morph_node_get_active_morphs_vtoff < 0) g_globals.morph_node_get_active_morphs_vtoff = 0x290;
+
+        log_printf("[ue3] RefSkeleton  = +0x%X (vtable: GetBoneAtoms=+0x%X GetActiveMorphs=+0x%X)",
+                   g_globals.skel_mesh_ref_skeleton_off, g_globals.anim_node_get_bone_atoms_vtoff,
+                   g_globals.morph_node_get_active_morphs_vtoff);
     }
 
     return true;
@@ -700,6 +913,20 @@ bool get_actor_location(void* actor, float out_loc[3])
     if (!ptr_plausible(actor) || g_offsets.actor_location_off < 0 || !out_loc) return false;
     memcpy(out_loc, reinterpret_cast<const uint8_t*>(actor) + g_offsets.actor_location_off, 12);
     return isfinite(out_loc[0]) && isfinite(out_loc[1]) && isfinite(out_loc[2]);
+}
+
+void* find_player_pawn()
+{
+    if (!is_valid_uobject(g_last_pc)) return nullptr;
+    auto read_pawn = [](void* pc, int off) -> void* {
+        if (off < 0) return nullptr;
+        void* p = nullptr;
+        memcpy(&p, reinterpret_cast<const uint8_t*>(pc) + off, sizeof(p));
+        return (is_valid_uobject(p) && !(get_obj_flags(p) & kRF_ClassDefaultObject)) ? p : nullptr;
+    };
+    if (void* p = read_pawn(g_last_pc, g_offsets.pc_pawn_off)) return p;
+    if (void* p = read_pawn(g_last_pc, g_offsets.pc_ack_pawn_off)) return p;
+    return nullptr;
 }
 
 }  // namespace dod3::ue3

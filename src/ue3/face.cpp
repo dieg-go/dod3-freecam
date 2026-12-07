@@ -1,0 +1,1278 @@
+#include "ue3/face.h"
+#include "ue3/facefx_loader.h"
+#include "ue3/reflect.h"
+#include "ue3/scanner.h"
+#include "log.h"
+#include <windows.h>
+#include <MinHook.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+
+namespace dod3 {
+
+const char* face_expression_name(FaceExpression expr)
+{
+    switch (expr) {
+        case FaceExpression::None:        return "None (Game Default)";
+        case FaceExpression::NeutralOpen: return "Neutral (Eyes Open)";
+        case FaceExpression::Idle:        return "Idle";
+        case FaceExpression::Smile1:      return "Smile 1";
+        case FaceExpression::Smile2:      return "Smile 2";
+        case FaceExpression::Laugh:       return "Laugh";
+        case FaceExpression::Sad:         return "Sad";
+        case FaceExpression::Shout:       return "Shout";
+        case FaceExpression::Angry:       return "Angry";
+        case FaceExpression::Furious:     return "Furious";
+        case FaceExpression::Disgusted:   return "Disgusted";
+        case FaceExpression::Surprised:   return "Surprised";
+        case FaceExpression::Happy:       return "Happy";
+        case FaceExpression::Smirk:       return "Smirk";
+        case FaceExpression::Joyful:      return "Joyful";
+        default:                          return "Unknown";
+    }
+}
+
+const char* face_eye_preset_name(FaceEyePreset eye)
+{
+    switch (eye) {
+        case FaceEyePreset::None:     return "None";
+        case FaceEyePreset::Happy:    return "Happy";
+        case FaceEyePreset::Angry:    return "Angry";
+        case FaceEyePreset::Sad:      return "Sad";
+        case FaceEyePreset::Surprise: return "Surprised";
+        case FaceEyePreset::Disgust:  return "Disgusted";
+        default:                      return "Unknown";
+    }
+}
+
+const char* face_mouth_preset_name(FaceMouthPreset mouth)
+{
+    switch (mouth) {
+        case FaceMouthPreset::None:    return "None";
+        case FaceMouthPreset::Smile1:  return "Smile 1";
+        case FaceMouthPreset::Smile2:  return "Smile 2";
+        case FaceMouthPreset::Smile3:  return "Smile 3";
+        case FaceMouthPreset::Laugh1:  return "Laugh 1";
+        case FaceMouthPreset::Laugh2:  return "Laugh 2";
+        case FaceMouthPreset::Shout:   return "Shout";
+        case FaceMouthPreset::Clench:  return "Clench";
+        case FaceMouthPreset::Disgust: return "Disgusted";
+        default:                       return "Unknown";
+    }
+}
+
+namespace ue3 {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kRadToDeg = 180.0f / kPi;
+
+// Verified UE3 runtime struct layouts in Sqex03Game.exe (Win64)
+constexpr size_t kMeshBoneSize = 0x50;
+constexpr size_t kMeshBoneOrientOff = 0x10;
+constexpr size_t kMeshBonePosOff = 0x20;
+
+struct alignas(16) FBoneAtom {
+    float rot[4];    // FQuat (x, y, z, w)
+    float trans[3];  // FVector (x, y, z)
+    float scale;     // uniform scale
+};
+static_assert(sizeof(FBoneAtom) == 0x20, "FBoneAtom must be 32 bytes");
+
+#pragma pack(push, 4)
+struct FActiveMorph {
+    void* target;  // UMorphTarget*
+    float weight;  // blend weight
+};
+#pragma pack(pop)
+static_assert(sizeof(FActiveMorph) == 0x0C, "FActiveMorph must be 12 bytes");
+
+struct Vec3 {
+    float x, y, z;
+};
+
+float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+void qmul_wxyz(const float a[4], const float b[4], float out[4])
+{
+    const float aw = a[0], ax = a[1], ay = a[2], az = a[3];
+    const float bw = b[0], bx = b[1], by = b[2], bz = b[3];
+    out[0] = aw * bw - ax * bx - ay * by - az * bz;
+    out[1] = aw * bx + ax * bw + ay * bz - az * by;
+    out[2] = aw * by - ax * bz + ay * bw + az * bx;
+    out[3] = aw * bz + ax * by - ay * bx + az * bw;
+}
+
+void qnormalize_wxyz(float q[4])
+{
+    const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (n2 < 1e-12f) {
+        q[0] = 1.0f;
+        q[1] = q[2] = q[3] = 0.0f;
+        return;
+    }
+    const float inv = 1.0f / sqrtf(n2);
+    q[0] *= inv;
+    q[1] *= inv;
+    q[2] *= inv;
+    q[3] *= inv;
+}
+
+// Raise canonicalized (w >= 0) unit quaternion to power `t` (supports t in [0, 1.5])
+void qpow_wxyz(const float q[4], float t, float out[4])
+{
+    const float vlen = sqrtf(q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (vlen < 1e-6f || fabsf(t) < 1e-5f) {
+        out[0] = 1.0f;
+        out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    const float half_ang = atan2f(vlen, clampf(q[0], -1.0f, 1.0f));
+    const float scaled = half_ang * t;
+    const float s = sinf(scaled) / vlen;
+    out[0] = cosf(scaled);
+    out[1] = q[1] * s;
+    out[2] = q[2] * s;
+    out[3] = q[3] * s;
+}
+
+// ============================================================================
+// Playable character identification & FaceFX library cache
+// ============================================================================
+
+enum class CharId : int {
+    Unknown = 0,
+    Zero,
+    ZeroPrologue,
+    One,
+    Two,
+    Three,
+    Four,
+    Five,
+    BrotherOne,
+    Dragon,
+    Count
+};
+
+struct CharDescriptor {
+    CharId id = CharId::Unknown;
+    const char* display_name = "Unknown";
+    bool two_eyes = false;
+    bool unsupported = false;
+    const wchar_t* native_rel_path = nullptr;
+    const char* native_export = nullptr;
+};
+
+const CharDescriptor kCharTable[static_cast<int>(CharId::Count)] = {
+    { CharId::Unknown,      "Unknown",          true,  false, nullptr, nullptr },
+    { CharId::Zero,         "Zero",             false, false, L"Sqex03Game\\CookedPCConsole\\Sqex03GameData.upk",     "FaceFX_PL_00" },
+    { CharId::ZeroPrologue, "Zero (Prologue)",  true,  false, L"Sqex03Game\\CookedPCConsole\\PL_01_SF.upk",           "FaceFX_PL_01" },
+    { CharId::One,          "One",              true,  false, L"DLC\\ADDSCENARIO00001\\SS_000_DLC_SF.upk",            "FaceFX_SS_00" },
+    { CharId::Two,          "Two",              true,  false, L"DLC\\ADDSCENARIO00002\\SS_002_DLC_SF.upk",            "FaceFX_SS_02" },
+    { CharId::Three,        "Three",            true,  false, L"DLC\\ADDSCENARIO00003\\SS_003_DLC_SF.upk",            "FaceFX_SS_03" },
+    { CharId::Four,         "Four",             true,  false, L"DLC\\ADDSCENARIO00004\\SS_004_DLC_SF.upk",            "FaceFX_SS_04" },
+    { CharId::Five,         "Five",             true,  false, L"DLC\\ADDSCENARIO00005\\SS_005_DLC_SF.upk",            "FaceFX_SS_05" },
+    { CharId::BrotherOne,   "Brother One",      true,  false, L"DLC\\ADDSCENARIO00001\\SS_001_DLC_SF.upk",            "FaceFX_SS_01" },
+    { CharId::Dragon,       "Dragon",           true,  true,  nullptr, nullptr },
+};
+
+std::wstring g_game_root;
+bool g_game_root_init = false;
+
+void ensure_game_root()
+{
+    if (g_game_root_init) return;
+    g_game_root_init = true;
+
+    wchar_t exe_path[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) return;
+
+    // Strip "\Binaries\Win64\Sqex03Game.exe" -> "<game_root>\"
+    std::wstring p(exe_path);
+    for (int strip = 0; strip < 3; strip++) {
+        const size_t slash = p.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return;
+        p.resize(slash);
+    }
+    p.push_back(L'\\');
+    g_game_root = p;
+}
+
+bool g_demo_1eye_tried = false;
+bool g_demo_2eye_tried = false;
+facefx::PoseLibrary g_demo_1eye;
+facefx::PoseLibrary g_demo_2eye;
+
+bool g_native_tried[static_cast<int>(CharId::Count)] = {};
+facefx::PoseLibrary g_native_libs[static_cast<int>(CharId::Count)];
+
+const facefx::PoseLibrary* get_demo_library(bool two_eyes)
+{
+    ensure_game_root();
+    if (g_game_root.empty()) return nullptr;
+
+    if (!two_eyes) {
+        if (!g_demo_1eye_tried) {
+            g_demo_1eye_tried = true;
+            const std::wstring path = g_game_root + L"Sqex03Game\\CookedPCConsole\\PL_ALL_SF.upk";
+            std::string err;
+            const ULONGLONG t0 = GetTickCount64();
+            if (facefx::load_facefx_from_upk(path.c_str(), "PL_00_demo_FaceFX_Asset", g_demo_1eye, &err)) {
+                log_printf("[ue3/face] Loaded PL_00_demo_FaceFX_Asset (%zu poses, %llums)",
+                           g_demo_1eye.poses.size(), (unsigned long long)(GetTickCount64() - t0));
+            } else {
+                log_printf("[ue3/face] Warning: Failed to load PL_00_demo_FaceFX_Asset: %s", err.c_str());
+            }
+        }
+        return g_demo_1eye.poses.empty() ? nullptr : &g_demo_1eye;
+    }
+
+    if (!g_demo_2eye_tried) {
+        g_demo_2eye_tried = true;
+        const std::wstring path = g_game_root + L"Sqex03Game\\CookedPCConsole\\BG00_20_M0020_E0900_SP.umap";
+        std::string err;
+        const ULONGLONG t0 = GetTickCount64();
+        if (facefx::load_facefx_from_upk(path.c_str(), "PL_01_NO_L_ARM_FaceFX_Asset", g_demo_2eye, &err)) {
+            log_printf("[ue3/face] Loaded PL_01_NO_L_ARM_FaceFX_Asset (%zu poses, %llums)",
+                       g_demo_2eye.poses.size(), (unsigned long long)(GetTickCount64() - t0));
+        } else {
+            log_printf("[ue3/face] Warning: Failed to load PL_01_NO_L_ARM_FaceFX_Asset: %s (falling back to PL_00_demo)",
+                       err.c_str());
+        }
+    }
+    if (!g_demo_2eye.poses.empty()) return &g_demo_2eye;
+    return get_demo_library(false);
+}
+
+// SEH helper: try reading live UFaceFXAsset::RawFaceFXActorBytes directly from RAM
+bool read_live_facefx_bytes(void* skel_mesh, const uint8_t** out_data, size_t* out_size)
+{
+    *out_data = nullptr;
+    *out_size = 0;
+    const auto& off = offsets();
+    if (!is_valid_uobject(skel_mesh) || off.skel_mesh_facefx_asset_off < 0 || off.facefx_raw_actor_bytes_off < 0)
+        return false;
+
+    __try {
+        void* ffx_asset = nullptr;
+        memcpy(&ffx_asset, reinterpret_cast<const uint8_t*>(skel_mesh) + off.skel_mesh_facefx_asset_off,
+               sizeof(ffx_asset));
+        if (!is_valid_uobject(ffx_asset)) return false;
+
+        TArray<uint8_t> raw{};
+        memcpy(&raw, reinterpret_cast<const uint8_t*>(ffx_asset) + off.facefx_raw_actor_bytes_off, sizeof(raw));
+        if (!ptr_plausible_unaligned(raw.Data) || raw.Count < 64 || raw.Count > 4 * 1024 * 1024) return false;
+        *out_data = raw.Data;
+        *out_size = static_cast<size_t>(raw.Count);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const facefx::PoseLibrary* get_native_library(CharId cid, void* skel_mesh, facefx::PoseLibrary& live_buf)
+{
+    // Prefer the equipped SkeletalMesh's own live UFaceFXAsset in RAM if RawFaceFXActorBytes is populated
+    const uint8_t* raw_data = nullptr;
+    size_t raw_size = 0;
+    if (read_live_facefx_bytes(skel_mesh, &raw_data, &raw_size)) {
+        std::string err;
+        if (facefx::parse_facb(raw_data, raw_size, live_buf, &err)) {
+            log_printf("[ue3/face] Parsed live UFaceFXAsset '%s' from RAM (%zu poses, 2eye_blink=%d)",
+                       live_buf.actor_name.c_str(), live_buf.poses.size(), live_buf.has_right_eye_blink ? 1 : 0);
+            return &live_buf;
+        }
+    }
+
+    const int idx = static_cast<int>(cid);
+    if (idx <= 0 || idx >= static_cast<int>(CharId::Count)) return nullptr;
+    const auto& desc = kCharTable[idx];
+    if (!desc.native_rel_path || !desc.native_export) return nullptr;
+
+    if (!g_native_tried[idx]) {
+        g_native_tried[idx] = true;
+        ensure_game_root();
+        if (!g_game_root.empty()) {
+            const std::wstring path = g_game_root + desc.native_rel_path;
+            std::string err;
+            if (facefx::load_facefx_from_upk(path.c_str(), desc.native_export, g_native_libs[idx], &err)) {
+                log_printf("[ue3/face] Loaded native %s from disk (%zu poses, 2eye_blink=%d)",
+                           desc.native_export, g_native_libs[idx].poses.size(),
+                           g_native_libs[idx].has_right_eye_blink ? 1 : 0);
+            } else {
+                log_printf("[ue3/face] Warning: Failed loading native %s: %s", desc.native_export, err.c_str());
+            }
+        }
+    }
+    return g_native_libs[idx].poses.empty() ? nullptr : &g_native_libs[idx];
+}
+
+CharId detect_character(void* pawn, const char* skel_name)
+{
+    char pawn_cls[96] = {};
+    if (is_valid_uobject(pawn)) {
+        if (void* cls = get_obj_class(pawn)) {
+            get_obj_name(cls, pawn_cls, sizeof(pawn_cls));
+        }
+    }
+
+    if (str_icontains(pawn_cls, "Dragon") || str_icontains(skel_name, "dr_0") || str_icontains(skel_name, "dr0"))
+        return CharId::Dragon;
+    if (str_icontains(pawn_cls, "SS00") || str_icontains(skel_name, "ss_000")) return CharId::One;
+    if (str_icontains(pawn_cls, "SS01") || str_icontains(skel_name, "ss_001")) return CharId::BrotherOne;
+    if (str_icontains(pawn_cls, "SS02") || str_icontains(skel_name, "ss_002")) return CharId::Two;
+    if (str_icontains(pawn_cls, "SS03") || str_icontains(skel_name, "ss_003")) return CharId::Three;
+    if (str_icontains(pawn_cls, "SS04") || str_icontains(skel_name, "ss_004")) return CharId::Four;
+    if (str_icontains(pawn_cls, "SS05") || str_icontains(skel_name, "ss_005")) return CharId::Five;
+    if (str_icontains(skel_name, "pl_01")) return CharId::ZeroPrologue;
+    if (str_icontains(skel_name, "pl_00") || str_icontains(pawn_cls, "PawnPlayer")) return CharId::Zero;
+    return CharId::Unknown;
+}
+
+// ============================================================================
+// Scanned character rig & evaluation state (game thread only)
+// ============================================================================
+
+constexpr int kMaxWinkTargets = 8;
+constexpr int kMaxActivePoses = 16;
+
+struct ScannedRig {
+    void* mesh_comp = nullptr;
+    void* skel_mesh = nullptr;
+    void* anim_tree = nullptr;
+    void* root_morph_node = nullptr;
+
+    CharId char_id = CharId::Unknown;
+    bool two_eyes = false;
+    bool unsupported_pawn = false;
+    char skel_name[64] = {};
+
+    int head_bone_idx = -1;
+    int bone_idx[facefx::FB_Count];
+    float ref_pos_ue[facefx::FB_Count][3];
+    float ref_rot_ue[facefx::FB_Count][4];  // FQuat (x, y, z, w)
+    float ref_rot_fx[facefx::FB_Count][4];  // FxQuat (w, x, y, z)
+    int facial_bones_found = 0;
+
+    void* wink_targets[kMaxWinkTargets] = {};
+    int wink_target_count = 0;
+
+    facefx::PoseLibrary live_native_buf;
+    const facefx::PoseLibrary* demo_lib = nullptr;
+    const facefx::PoseLibrary* native_lib = nullptr;
+
+    void clear()
+    {
+        mesh_comp = nullptr;
+        skel_mesh = nullptr;
+        anim_tree = nullptr;
+        root_morph_node = nullptr;
+        char_id = CharId::Unknown;
+        two_eyes = false;
+        unsupported_pawn = false;
+        skel_name[0] = '\0';
+        head_bone_idx = -1;
+        for (int i = 0; i < facefx::FB_Count; i++) {
+            bone_idx[i] = -1;
+            ref_pos_ue[i][0] = ref_pos_ue[i][1] = ref_pos_ue[i][2] = 0.0f;
+            ref_rot_ue[i][0] = ref_rot_ue[i][1] = ref_rot_ue[i][2] = 0.0f;
+            ref_rot_ue[i][3] = 1.0f;
+            ref_rot_fx[i][0] = 1.0f;
+            ref_rot_fx[i][1] = ref_rot_fx[i][2] = ref_rot_fx[i][3] = 0.0f;
+        }
+        facial_bones_found = 0;
+        wink_target_count = 0;
+        for (int i = 0; i < kMaxWinkTargets; i++) wink_targets[i] = nullptr;
+        live_native_buf = facefx::PoseLibrary{};
+        demo_lib = nullptr;
+        native_lib = nullptr;
+    }
+};
+
+struct ActivePoseEntry {
+    const facefx::PoseData* pose = nullptr;
+    float weight = 0.0f;
+};
+
+struct EvalFaceState {
+    bool active = false;
+    bool two_eyes = false;
+    float eyes_close = 0.0f;
+    int pose_count = 0;
+    ActivePoseEntry poses[kMaxActivePoses] = {};
+};
+
+std::mutex g_mu;
+FaceParams g_params{};
+FaceUiStatus g_status{};
+std::atomic<uint64_t> g_params_gen{ 0 };
+std::atomic<bool> g_req_exit_flush{ false };
+
+ScannedRig g_rig{};
+EvalFaceState g_eval{};
+uint64_t g_applied_gen = 0;
+bool g_was_active = false;
+float g_look_yaw = 0.0f;
+float g_look_pitch = 0.0f;
+bool g_look_valid = false;
+
+// ============================================================================
+// Hooks: UAnimTree::GetBoneAtoms & UAnimTree::GetActiveMorphs
+// ============================================================================
+
+using FnGetBoneAtoms = void(__fastcall*)(void* anim_node, TArray<FBoneAtom>* atoms, void* required_bones,
+                                         void* out_root_motion, void* b_has_root_motion, void* out_curve);
+using FnGetActiveMorphs = void(__fastcall*)(void* obj, TArray<FActiveMorph>* out_morphs);
+using FnMallocRealloc = void*(__fastcall*)(void* fmalloc, void* original, size_t count, uint32_t alignment);
+
+constexpr int kMaxBoneHookSlots = 8;
+void* g_bone_hook_targets[kMaxBoneHookSlots] = {};
+FnGetBoneAtoms g_bone_hook_origs[kMaxBoneHookSlots] = {};
+
+FnGetActiveMorphs g_orig_animtree_get_active_morphs = nullptr;
+bool g_animtree_morph_hooked = false;
+
+constexpr int kMaxMorphHookSlots = 4;
+void* g_morph_hook_targets[kMaxMorphHookSlots] = {};
+FnGetActiveMorphs g_morph_hook_origs[kMaxMorphHookSlots] = {};
+
+void apply_facial_bones(TArray<FBoneAtom>* atoms)
+{
+    if (!g_eval.active || !atoms || !ptr_plausible(atoms->Data) || atoms->Count <= 0) return;
+
+    float dp_accum[facefx::FB_Count][3] = {};
+    float dq_accum[facefx::FB_Count][4];
+    for (int b = 0; b < facefx::FB_Count; b++) {
+        dq_accum[b][0] = 1.0f;
+        dq_accum[b][1] = dq_accum[b][2] = dq_accum[b][3] = 0.0f;
+    }
+
+    for (int pi = 0; pi < g_eval.pose_count; pi++) {
+        const facefx::PoseData* pose = g_eval.poses[pi].pose;
+        const float w = g_eval.poses[pi].weight;
+        if (!pose || w <= 1e-4f) continue;
+
+        for (const auto& d : pose->deltas) {
+            const int b = d.bone_id;
+            if (b < 0 || b >= facefx::FB_Count) continue;
+            if (!g_eval.two_eyes && facefx::is_right_eye_socket_bone(b)) continue;
+            if (g_rig.bone_idx[b] < 0) continue;
+
+            dp_accum[b][0] += w * d.dp_fx[0];
+            dp_accum[b][1] += w * d.dp_fx[1];
+            dp_accum[b][2] += w * d.dp_fx[2];
+
+            float q_scaled[4] = {};
+            qpow_wxyz(d.dq_parent_fx, w, q_scaled);
+            float q_next[4] = {};
+            qmul_wxyz(dq_accum[b], q_scaled, q_next);
+            qnormalize_wxyz(q_next);
+            memcpy(dq_accum[b], q_next, sizeof(q_next));
+        }
+    }
+
+    for (int b = 0; b < facefx::FB_Count; b++) {
+        if (!g_eval.two_eyes && facefx::is_right_eye_socket_bone(b)) continue;
+        const int idx = g_rig.bone_idx[b];
+        if (idx < 0 || idx >= atoms->Count) continue;
+
+        FBoneAtom& atom = atoms->Data[idx];
+
+        // Compute final rotation in FaceFX space: ref_rot_fx * dq_accum
+        float final_fx[4] = {};
+        qmul_wxyz(g_rig.ref_rot_fx[b], dq_accum[b], final_fx);
+        qnormalize_wxyz(final_fx);
+
+        // Convert FaceFX (w, x, y, z) -> UE3 FQuat (x, y, z, w) via Y-reflection: (fx.x, -fx.y, fx.z, fx.w)
+        float ue_q[4] = { final_fx[1], -final_fx[2], final_fx[3], final_fx[0] };
+        const float dot = ue_q[0] * g_rig.ref_rot_ue[b][0] + ue_q[1] * g_rig.ref_rot_ue[b][1] +
+                          ue_q[2] * g_rig.ref_rot_ue[b][2] + ue_q[3] * g_rig.ref_rot_ue[b][3];
+        if (dot < 0.0f) {
+            ue_q[0] = -ue_q[0];
+            ue_q[1] = -ue_q[1];
+            ue_q[2] = -ue_q[2];
+            ue_q[3] = -ue_q[3];
+        }
+
+        atom.rot[0] = ue_q[0];
+        atom.rot[1] = ue_q[1];
+        atom.rot[2] = ue_q[2];
+        atom.rot[3] = ue_q[3];
+
+        // Convert FaceFX translation delta -> UE3 via Y-reflection: (dx, -dy, dz)
+        atom.trans[0] = g_rig.ref_pos_ue[b][0] + dp_accum[b][0];
+        atom.trans[1] = g_rig.ref_pos_ue[b][1] - dp_accum[b][1];
+        atom.trans[2] = g_rig.ref_pos_ue[b][2] + dp_accum[b][2];
+    }
+}
+
+bool ensure_morph_capacity(TArray<FActiveMorph>* arr, int32_t needed)
+{
+    if (!arr) return false;
+    if (needed <= arr->Max && arr->Data) return true;
+
+    void** gm_ptr = globals().gmalloc_ptr;
+    if (!gm_ptr || !ptr_plausible(*gm_ptr)) return false;
+    void* gm = *gm_ptr;
+    void** vtbl = nullptr;
+    memcpy(&vtbl, gm, sizeof(vtbl));
+    if (!ptr_plausible(vtbl)) return false;
+
+    auto fn_realloc = reinterpret_cast<FnMallocRealloc>(vtbl[0x18 / sizeof(void*)]);
+    if (!in_text_section(reinterpret_cast<void*>(fn_realloc))) return false;
+
+    const int32_t new_max = (needed < 8) ? 8 : (needed + 4);
+    void* new_data = fn_realloc(gm, arr->Data, static_cast<size_t>(new_max) * sizeof(FActiveMorph), 8);
+    if (!new_data) return false;
+    arr->Data = reinterpret_cast<FActiveMorph*>(new_data);
+    arr->Max = new_max;
+    return true;
+}
+
+void apply_facial_morphs(TArray<FActiveMorph>* out_morphs)
+{
+    if (!g_eval.active || !out_morphs || g_rig.wink_target_count <= 0) return;
+
+    const float want = clampf(g_eval.eyes_close, 0.0f, 1.0f);
+
+    for (int t = 0; t < g_rig.wink_target_count; t++) {
+        void* tgt = g_rig.wink_targets[t];
+        if (!tgt) continue;
+
+        bool found = false;
+        if (out_morphs->Data && out_morphs->Count > 0) {
+            for (int32_t i = 0; i < out_morphs->Count; i++) {
+                if (out_morphs->Data[i].target == tgt) {
+                    out_morphs->Data[i].weight = want;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found && want > 0.001f) {
+            if (ensure_morph_capacity(out_morphs, out_morphs->Count + 1)) {
+                out_morphs->Data[out_morphs->Count].target = tgt;
+                out_morphs->Data[out_morphs->Count].weight = want;
+                out_morphs->Count++;
+            }
+        }
+    }
+}
+
+template <int Slot>
+void __fastcall hook_get_bone_atoms(void* anim_node, TArray<FBoneAtom>* atoms, void* required_bones,
+                                    void* out_root_motion, void* b_has_root_motion, void* out_curve)
+{
+    g_bone_hook_origs[Slot](anim_node, atoms, required_bones, out_root_motion, b_has_root_motion, out_curve);
+    if (g_eval.active && anim_node && anim_node == g_rig.anim_tree) {
+        apply_facial_bones(atoms);
+    }
+}
+
+void* get_bone_hook_fn(int slot)
+{
+    switch (slot) {
+        case 0: return reinterpret_cast<void*>(&hook_get_bone_atoms<0>);
+        case 1: return reinterpret_cast<void*>(&hook_get_bone_atoms<1>);
+        case 2: return reinterpret_cast<void*>(&hook_get_bone_atoms<2>);
+        case 3: return reinterpret_cast<void*>(&hook_get_bone_atoms<3>);
+        case 4: return reinterpret_cast<void*>(&hook_get_bone_atoms<4>);
+        case 5: return reinterpret_cast<void*>(&hook_get_bone_atoms<5>);
+        case 6: return reinterpret_cast<void*>(&hook_get_bone_atoms<6>);
+        case 7: return reinterpret_cast<void*>(&hook_get_bone_atoms<7>);
+        default: return nullptr;
+    }
+}
+
+void ensure_bone_atoms_hooked(void* anim_tree)
+{
+    if (!ptr_plausible(anim_tree)) return;
+    const int vtoff = globals().anim_node_get_bone_atoms_vtoff;
+    if (vtoff <= 0) return;
+
+    void** vtbl = nullptr;
+    memcpy(&vtbl, anim_tree, sizeof(vtbl));
+    if (!ptr_plausible(vtbl)) return;
+    void* fn = vtbl[vtoff / sizeof(void*)];
+    if (!in_text_section(fn)) return;
+
+    for (int i = 0; i < kMaxBoneHookSlots; i++) {
+        if (g_bone_hook_targets[i] == fn) return;
+    }
+    for (int i = 0; i < kMaxBoneHookSlots; i++) {
+        if (g_bone_hook_targets[i] == nullptr) {
+            void* detour = get_bone_hook_fn(i);
+            if (MH_CreateHook(fn, detour, reinterpret_cast<void**>(&g_bone_hook_origs[i])) == MH_OK &&
+                MH_EnableHook(fn) == MH_OK) {
+                g_bone_hook_targets[i] = fn;
+                log_printf("[ue3/face] Hooked AnimTree::GetBoneAtoms at %p (slot %d)", fn, i);
+            } else {
+                log_printf("[ue3/face] Warning: Failed to hook AnimTree::GetBoneAtoms at %p", fn);
+            }
+            return;
+        }
+    }
+}
+
+void __fastcall hook_animtree_get_active_morphs(void* anim_tree, TArray<FActiveMorph>* out_morphs)
+{
+    g_orig_animtree_get_active_morphs(anim_tree, out_morphs);
+    if (g_eval.active && anim_tree && anim_tree == g_rig.anim_tree) {
+        apply_facial_morphs(out_morphs);
+    }
+}
+
+template <int Slot>
+void __fastcall hook_morph_node_get_active_morphs(void* morph_node, TArray<FActiveMorph>* out_morphs)
+{
+    g_morph_hook_origs[Slot](morph_node, out_morphs);
+    if (g_eval.active && morph_node && morph_node == g_rig.root_morph_node) {
+        apply_facial_morphs(out_morphs);
+    }
+}
+
+void* get_morph_hook_fn(int slot)
+{
+    switch (slot) {
+        case 0: return reinterpret_cast<void*>(&hook_morph_node_get_active_morphs<0>);
+        case 1: return reinterpret_cast<void*>(&hook_morph_node_get_active_morphs<1>);
+        case 2: return reinterpret_cast<void*>(&hook_morph_node_get_active_morphs<2>);
+        case 3: return reinterpret_cast<void*>(&hook_morph_node_get_active_morphs<3>);
+        default: return nullptr;
+    }
+}
+
+void ensure_morph_node_hooked(void* root_morph_node)
+{
+    if (g_animtree_morph_hooked || !ptr_plausible(root_morph_node)) return;
+    const int vtoff = globals().morph_node_get_active_morphs_vtoff;
+    if (vtoff <= 0) return;
+
+    void** vtbl = nullptr;
+    memcpy(&vtbl, root_morph_node, sizeof(vtbl));
+    if (!ptr_plausible(vtbl)) return;
+    void* fn = vtbl[vtoff / sizeof(void*)];
+    if (!in_text_section(fn)) return;
+
+    for (int i = 0; i < kMaxMorphHookSlots; i++) {
+        if (g_morph_hook_targets[i] == fn) return;
+    }
+    for (int i = 0; i < kMaxMorphHookSlots; i++) {
+        if (g_morph_hook_targets[i] == nullptr) {
+            void* detour = get_morph_hook_fn(i);
+            if (MH_CreateHook(fn, detour, reinterpret_cast<void**>(&g_morph_hook_origs[i])) == MH_OK &&
+                MH_EnableHook(fn) == MH_OK) {
+                g_morph_hook_targets[i] = fn;
+                log_printf("[ue3/face] Hooked MorphNode::GetActiveMorphs at %p (slot %d)", fn, i);
+            }
+            return;
+        }
+    }
+}
+
+// ============================================================================
+// Rig scanning & MorphTarget discovery
+// ============================================================================
+
+void collect_wink_targets_from_set(void* morph_set, ScannedRig& rig)
+{
+    const auto& off = offsets();
+    if (!is_valid_uobject(morph_set) || off.morph_set_targets_off < 0) return;
+
+    TArray<void*> targets{};
+    memcpy(&targets, reinterpret_cast<const uint8_t*>(morph_set) + off.morph_set_targets_off, sizeof(targets));
+    if (!ptr_plausible(targets.Data) || targets.Count <= 0 || targets.Count > 512) return;
+
+    char set_name[128] = "?";
+    get_obj_name(morph_set, set_name, sizeof(set_name));
+
+    char name_buf[128];
+    char existing_buf[128];
+    for (int32_t i = 0; i < targets.Count && rig.wink_target_count < kMaxWinkTargets; i++) {
+        void* mt = targets.Data[i];
+        if (!is_valid_uobject(mt)) continue;
+        if (!get_obj_name(mt, name_buf, sizeof(name_buf))) continue;
+        if (str_icontains(name_buf, "Wink")) {
+            bool dup = false;
+            for (int k = 0; k < rig.wink_target_count; k++) {
+                if (rig.wink_targets[k] == mt ||
+                    (get_obj_name(rig.wink_targets[k], existing_buf, sizeof(existing_buf)) &&
+                     _stricmp(existing_buf, name_buf) == 0)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                rig.wink_targets[rig.wink_target_count++] = mt;
+                log_printf("[ue3/face]   morph: %s.%s", set_name, name_buf);
+            }
+        }
+    }
+}
+
+void* get_morph_set_base_mesh(void* morph_set)
+{
+    const auto& off = offsets();
+    if (!is_valid_uobject(morph_set) || off.morph_set_base_mesh_off < 0) return nullptr;
+    void* base_mesh = nullptr;
+    memcpy(&base_mesh, reinterpret_cast<const uint8_t*>(morph_set) + off.morph_set_base_mesh_off, sizeof(base_mesh));
+    return base_mesh;
+}
+
+void scan_rig_impl(void* pawn, void* mesh_comp, void* skel_mesh, void* anim_tree)
+{
+    const auto& off = offsets();
+    const int ref_skel_off = globals().skel_mesh_ref_skeleton_off;
+
+    g_rig.clear();
+    g_rig.mesh_comp = mesh_comp;
+    g_rig.skel_mesh = skel_mesh;
+    g_rig.anim_tree = anim_tree;
+
+    get_obj_name(skel_mesh, g_rig.skel_name, sizeof(g_rig.skel_name));
+
+    g_rig.char_id = detect_character(pawn, g_rig.skel_name);
+    const auto& cdesc = kCharTable[static_cast<int>(g_rig.char_id)];
+    g_rig.two_eyes = cdesc.two_eyes;
+    g_rig.unsupported_pawn = cdesc.unsupported;
+
+    if (g_rig.unsupported_pawn) {
+        log_printf("[ue3/face] Unsupported playable pawn (%s, skel=%s)", cdesc.display_name, g_rig.skel_name);
+        return;
+    }
+
+    // 1. Scan USkeletalMesh::RefSkeleton (TArray<FMeshBone>, stride 0x50)
+    if (ref_skel_off >= 0) {
+        TArray<uint8_t> ref_skel{};
+        memcpy(&ref_skel, reinterpret_cast<const uint8_t*>(skel_mesh) + ref_skel_off, sizeof(ref_skel));
+        if (ptr_plausible(ref_skel.Data) && ref_skel.Count > 0 && ref_skel.Count < 1024) {
+            char bname[128];
+            for (int32_t i = 0; i < ref_skel.Count; i++) {
+                const uint8_t* bone_ptr = ref_skel.Data + static_cast<size_t>(i) * kMeshBoneSize;
+                FName fn{};
+                memcpy(&fn, bone_ptr, sizeof(fn));
+                if (!read_fname(fn, bname, sizeof(bname))) continue;
+
+                if (_stricmp(bname, "HEAD") == 0) {
+                    g_rig.head_bone_idx = i;
+                    continue;
+                }
+
+                const int fb_id = facefx::find_facial_bone_id(bname);
+                if (fb_id >= 0 && g_rig.bone_idx[fb_id] < 0) {
+                    g_rig.bone_idx[fb_id] = i;
+                    memcpy(g_rig.ref_rot_ue[fb_id], bone_ptr + kMeshBoneOrientOff, 16);
+                    memcpy(g_rig.ref_pos_ue[fb_id], bone_ptr + kMeshBonePosOff, 12);
+                    // Precompute FaceFX-space rest rotation: FxQuat(w, x, -y, z)
+                    g_rig.ref_rot_fx[fb_id][0] = g_rig.ref_rot_ue[fb_id][3];
+                    g_rig.ref_rot_fx[fb_id][1] = g_rig.ref_rot_ue[fb_id][0];
+                    g_rig.ref_rot_fx[fb_id][2] = -g_rig.ref_rot_ue[fb_id][1];
+                    g_rig.ref_rot_fx[fb_id][3] = g_rig.ref_rot_ue[fb_id][2];
+                    qnormalize_wxyz(g_rig.ref_rot_fx[fb_id]);
+                    g_rig.facial_bones_found++;
+                }
+            }
+        }
+    }
+
+    // 2. Scan native Wink_* morph targets (vertex-matched to this exact mesh/costume)
+    if (off.skel_comp_morph_sets_off >= 0) {
+        TArray<void*> morph_sets{};
+        memcpy(&morph_sets, reinterpret_cast<const uint8_t*>(mesh_comp) + off.skel_comp_morph_sets_off,
+               sizeof(morph_sets));
+        if (ptr_plausible(morph_sets.Data) && morph_sets.Count > 0 && morph_sets.Count < 64) {
+            for (int32_t i = 0; i < morph_sets.Count; i++) {
+                collect_wink_targets_from_set(morph_sets.Data[i], g_rig);
+            }
+        }
+    }
+    if (g_rig.wink_target_count == 0 && globals().objects && ptr_plausible(globals().objects->Data)) {
+        char cls_buf[64];
+        for (int32_t i = 0; i < globals().objects->Count; i++) {
+            void* obj = globals().objects->Data[i];
+            if (!ptr_plausible(obj) || (get_obj_flags(obj) & kRF_ClassDefaultObject)) continue;
+            void* cls = get_obj_class(obj);
+            if (!cls || !get_obj_name(cls, cls_buf, sizeof(cls_buf)) || strcmp(cls_buf, "MorphTargetSet") != 0) continue;
+            if (get_morph_set_base_mesh(obj) == skel_mesh) {
+                collect_wink_targets_from_set(obj, g_rig);
+            }
+        }
+    }
+
+    // 3. Hook AnimTree::GetBoneAtoms and optional MorphNode::GetActiveMorphs fallback
+    ensure_bone_atoms_hooked(anim_tree);
+    if (off.anim_tree_root_morph_nodes_off >= 0 && is_valid_uobject(anim_tree)) {
+        TArray<void*> roots{};
+        memcpy(&roots, reinterpret_cast<const uint8_t*>(anim_tree) + off.anim_tree_root_morph_nodes_off, sizeof(roots));
+        if (ptr_plausible(roots.Data) && roots.Count > 0 && is_valid_uobject(roots.Data[0])) {
+            g_rig.root_morph_node = roots.Data[0];
+            ensure_morph_node_hooked(g_rig.root_morph_node);
+        }
+    }
+
+    // 4. Load native per-character gameplay FaceFXAsset + hybrid cutscene FaceFXAsset
+    g_rig.native_lib = get_native_library(g_rig.char_id, skel_mesh, g_rig.live_native_buf);
+    if (g_rig.native_lib && g_rig.char_id == CharId::Zero && g_rig.native_lib->has_right_eye_blink) {
+        // Respect modded/two-eyed Zero meshes if their live FaceFXAsset authors Blink_Right
+        g_rig.two_eyes = true;
+    }
+    g_rig.demo_lib = get_demo_library(g_rig.two_eyes);
+
+    log_printf("[ue3/face] Rig scanned: char=%s skel=%s eyes=%s bones=%d/%d wink_morphs=%d demo_poses=%zu native_poses=%zu",
+               cdesc.display_name, g_rig.skel_name, g_rig.two_eyes ? "2-eye" : "1-eye",
+               g_rig.facial_bones_found, facefx::FB_Count, g_rig.wink_target_count,
+               g_rig.demo_lib ? g_rig.demo_lib->poses.size() : 0,
+               g_rig.native_lib ? g_rig.native_lib->poses.size() : 0);
+}
+
+void safe_scan_rig(void* pawn, void* mesh_comp, void* skel_mesh, void* anim_tree)
+{
+    __try {
+        scan_rig_impl(pawn, mesh_comp, skel_mesh, anim_tree);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log_printf("[ue3/face] Exception 0x%08X during rig scan", GetExceptionCode());
+        g_rig.clear();
+    }
+}
+
+void safe_force_skel_update(void* mesh_comp)
+{
+    auto fn = globals().force_skel_update;
+    if (!fn || !is_valid_uobject(mesh_comp)) return;
+    __try {
+        fn(mesh_comp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log_printf("[ue3/face] Exception 0x%08X in ForceSkelUpdate", GetExceptionCode());
+    }
+}
+
+bool safe_get_bone_matrix(void* mesh_comp, int32_t bone_idx, FMatrix& out_m)
+{
+    auto fn = globals().get_bone_matrix;
+    if (!fn || !is_valid_uobject(mesh_comp) || bone_idx < 0) return false;
+    __try {
+        fn(mesh_comp, &out_m, bone_idx);
+        return isfinite(out_m.M[3][0]) && isfinite(out_m.M[3][1]) && isfinite(out_m.M[3][2]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool compute_eyes_look_at_camera(void* mesh_comp, const float cam_loc[3], float& out_yaw_deg, float& out_pitch_deg)
+{
+    if (!cam_loc || g_rig.head_bone_idx < 0) return false;
+    if (g_rig.bone_idx[facefx::FB_L_EYE] < 0 && g_rig.bone_idx[facefx::FB_R_EYE] < 0) return false;
+
+    FMatrix head_m{};
+    if (!safe_get_bone_matrix(mesh_comp, g_rig.head_bone_idx, head_m)) return false;
+
+    auto vlen = [](float x, float y, float z) { return sqrtf(x * x + y * y + z * z); };
+    const float sx = vlen(head_m.M[0][0], head_m.M[0][1], head_m.M[0][2]);
+    const float sy = vlen(head_m.M[1][0], head_m.M[1][1], head_m.M[1][2]);
+    const float sz = vlen(head_m.M[2][0], head_m.M[2][1], head_m.M[2][2]);
+    if (sx < 1e-4f || sy < 1e-4f || sz < 1e-4f) return false;
+
+    const float hx[3] = { head_m.M[0][0] / sx, head_m.M[0][1] / sx, head_m.M[0][2] / sx };
+    const float hy[3] = { head_m.M[1][0] / sy, head_m.M[1][1] / sy, head_m.M[1][2] / sy };
+    const float hz[3] = { head_m.M[2][0] / sz, head_m.M[2][1] / sz, head_m.M[2][2] / sz };
+
+    const float dx = cam_loc[0] - head_m.M[3][0];
+    const float dy = cam_loc[1] - head_m.M[3][1];
+    const float dz = cam_loc[2] - head_m.M[3][2];
+
+    const Vec3 cam_head{
+        (dx * hx[0] + dy * hx[1] + dz * hx[2]) / sx,
+        (dx * hy[0] + dy * hy[1] + dz * hy[2]) / sy,
+        (dx * hz[0] + dy * hz[1] + dz * hz[2]) / sz,
+    };
+
+    // Average eye center (for flower-eye Zero, use L_EYE directly)
+    Vec3 eye_c{};
+    if (g_rig.two_eyes && g_rig.bone_idx[facefx::FB_L_EYE] >= 0 && g_rig.bone_idx[facefx::FB_R_EYE] >= 0) {
+        eye_c.x = 0.5f * (g_rig.ref_pos_ue[facefx::FB_L_EYE][0] + g_rig.ref_pos_ue[facefx::FB_R_EYE][0]);
+        eye_c.y = 0.5f * (g_rig.ref_pos_ue[facefx::FB_L_EYE][1] + g_rig.ref_pos_ue[facefx::FB_R_EYE][1]);
+        eye_c.z = 0.5f * (g_rig.ref_pos_ue[facefx::FB_L_EYE][2] + g_rig.ref_pos_ue[facefx::FB_R_EYE][2]);
+    } else if (g_rig.bone_idx[facefx::FB_L_EYE] >= 0) {
+        eye_c = { g_rig.ref_pos_ue[facefx::FB_L_EYE][0], g_rig.ref_pos_ue[facefx::FB_L_EYE][1],
+                  g_rig.ref_pos_ue[facefx::FB_L_EYE][2] };
+    } else {
+        eye_c = { g_rig.ref_pos_ue[facefx::FB_R_EYE][0], g_rig.ref_pos_ue[facefx::FB_R_EYE][1],
+                  g_rig.ref_pos_ue[facefx::FB_R_EYE][2] };
+    }
+
+    const float vx = cam_head.x - eye_c.x;
+    const float vy = cam_head.y - eye_c.y;
+    const float vz = cam_head.z - eye_c.z;
+    const float dist = sqrtf(vx * vx + vy * vy + vz * vz);
+    if (dist < 1e-3f) {
+        out_yaw_deg = 0.0f;
+        out_pitch_deg = 0.0f;
+        return true;
+    }
+
+    // UE3 HEAD local axes: +X = char left, -Y = char up, +Z = char forward
+    const float nx = vx / dist;
+    const float ny = vy / dist;
+    const float nz = vz / dist;
+
+    float fade = 1.0f;
+    if (nz < 0.05f) {
+        fade = clampf((nz + 0.45f) / 0.50f, 0.0f, 1.0f);
+    }
+
+    const float fwd = fmaxf(nz, 0.05f);
+    const float horiz = sqrtf(nx * nx + fwd * fwd);
+    out_yaw_deg = clampf(atan2f(nx, fwd) * kRadToDeg, -26.0f, 26.0f) * fade;
+    out_pitch_deg = clampf(atan2f(-ny, fmaxf(horiz, 0.05f)) * kRadToDeg, -22.0f, 15.0f) * fade;
+    return true;
+}
+
+// ============================================================================
+// Build EvalFaceState from FaceParams + loaded FaceFX libraries
+// ============================================================================
+
+const facefx::PoseData* find_pose_demo_first(const char* name)
+{
+    if (g_rig.demo_lib) {
+        if (const auto* p = g_rig.demo_lib->find_pose(name)) return p;
+    }
+    if (g_rig.native_lib) {
+        if (const auto* p = g_rig.native_lib->find_pose(name)) return p;
+    }
+    return nullptr;
+}
+
+const facefx::PoseData* find_pose_native_first(const char* name)
+{
+    if (g_rig.native_lib) {
+        if (const auto* p = g_rig.native_lib->find_pose(name)) return p;
+    }
+    if (g_rig.demo_lib) {
+        if (const auto* p = g_rig.demo_lib->find_pose(name)) return p;
+    }
+    return nullptr;
+}
+
+EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look_yaw, float look_pitch)
+{
+    EvalFaceState e{};
+    e.two_eyes = g_rig.two_eyes;
+    e.eyes_close = clampf(p.eyes_close, 0.0f, 1.0f);
+
+    auto add_pose = [&](const facefx::PoseData* pose, float weight) {
+        if (!pose || weight <= 1e-4f || e.pose_count >= kMaxActivePoses) return;
+        e.poses[e.pose_count++] = { pose, weight };
+    };
+
+    const float expr_w = clampf(p.expression_intensity, 0.0f, 1.5f);
+    switch (p.expression) {
+        case FaceExpression::None:        break;
+        case FaceExpression::NeutralOpen: break;
+        case FaceExpression::Idle:        add_pose(find_pose_demo_first("Idle_1"), expr_w); break;
+        case FaceExpression::Smile1:      add_pose(find_pose_demo_first("Smile_All1"), expr_w); break;
+        case FaceExpression::Smile2:      add_pose(find_pose_demo_first("Smile_All2"), expr_w); break;
+        case FaceExpression::Laugh:       add_pose(find_pose_demo_first("Laugh_All1"), expr_w); break;
+        case FaceExpression::Sad:         add_pose(find_pose_demo_first("Sad_All1"), expr_w); break;
+        case FaceExpression::Shout:       add_pose(find_pose_demo_first("Shout_All1"), expr_w); break;
+        case FaceExpression::Angry:
+            add_pose(find_pose_demo_first("Eye_Angry"), expr_w);
+            add_pose(find_pose_demo_first("Mouth_Clench"), expr_w);
+            break;
+        case FaceExpression::Furious:
+            add_pose(find_pose_demo_first("Eye_Angry"), expr_w);
+            add_pose(find_pose_demo_first("Mouth_Shout"), expr_w);
+            break;
+        case FaceExpression::Disgusted:
+            add_pose(find_pose_demo_first("Eye_Disgust"), expr_w);
+            add_pose(find_pose_demo_first("Mouth_Disgust"), expr_w);
+            break;
+        case FaceExpression::Surprised:
+            add_pose(find_pose_demo_first("Eye_Surprise"), expr_w);
+            add_pose(find_pose_demo_first("open"), expr_w);
+            break;
+        case FaceExpression::Happy:
+            add_pose(find_pose_demo_first("Eye_Happy"), expr_w);
+            add_pose(find_pose_demo_first("Mouth_Smile1"), expr_w);
+            break;
+        case FaceExpression::Smirk:
+            add_pose(find_pose_demo_first("Eye_Happy"), expr_w);
+            add_pose(find_pose_demo_first("Mouth_Smile3"), expr_w);
+            break;
+        case FaceExpression::Joyful:
+            add_pose(find_pose_demo_first("Eye_Happy"), expr_w);
+            add_pose(find_pose_demo_first("Mouth_Laugh2"), expr_w);
+            break;
+        default: break;
+    }
+
+    // Mix & Match Eye override
+    const float eye_w = clampf(p.eye_intensity, 0.0f, 1.5f);
+    switch (p.eye_preset) {
+        case FaceEyePreset::Happy:    add_pose(find_pose_demo_first("Eye_Happy"), eye_w); break;
+        case FaceEyePreset::Angry:    add_pose(find_pose_demo_first("Eye_Angry"), eye_w); break;
+        case FaceEyePreset::Sad:      add_pose(find_pose_demo_first("Eye_Sad"), eye_w); break;
+        case FaceEyePreset::Surprise: add_pose(find_pose_demo_first("Eye_Surprise"), eye_w); break;
+        case FaceEyePreset::Disgust:  add_pose(find_pose_demo_first("Eye_Disgust"), eye_w); break;
+        default: break;
+    }
+
+    // Mix & Match Mouth override
+    const float mouth_w = clampf(p.mouth_intensity, 0.0f, 1.5f);
+    switch (p.mouth_preset) {
+        case FaceMouthPreset::Smile1:  add_pose(find_pose_demo_first("Mouth_Smile1"), mouth_w); break;
+        case FaceMouthPreset::Smile2:  add_pose(find_pose_demo_first("Mouth_Smile2"), mouth_w); break;
+        case FaceMouthPreset::Smile3:  add_pose(find_pose_demo_first("Mouth_Smile3"), mouth_w); break;
+        case FaceMouthPreset::Laugh1:  add_pose(find_pose_demo_first("Mouth_Laugh1"), mouth_w); break;
+        case FaceMouthPreset::Laugh2:  add_pose(find_pose_demo_first("Mouth_Laugh2"), mouth_w); break;
+        case FaceMouthPreset::Shout:   add_pose(find_pose_demo_first("Mouth_Shout"), mouth_w); break;
+        case FaceMouthPreset::Clench:  add_pose(find_pose_demo_first("Mouth_Clench"), mouth_w); break;
+        case FaceMouthPreset::Disgust: add_pose(find_pose_demo_first("Mouth_Disgust"), mouth_w); break;
+        default: break;
+    }
+
+    // Native per-character Blink_Left / Blink_Right
+    const float bl = clampf(p.blink_left, 0.0f, 1.0f);
+    if (bl > 1e-4f) {
+        add_pose(find_pose_native_first("Blink_Left"), bl);
+    }
+    if (g_rig.two_eyes) {
+        const float br = clampf(p.blink_right, 0.0f, 1.0f);
+        if (br > 1e-4f) {
+            add_pose(find_pose_native_first("Blink_Right"), br);
+        }
+    }
+
+    // Eye Gaze (Look at Camera + manual offset) via artist-authored FaceFX gaze poses
+    const float total_yaw = (look_active ? look_yaw : 0.0f) + clampf(p.gaze_x, -1.0f, 1.0f) * 24.0f;
+    const float total_pitch = (look_active ? look_pitch : 0.0f) + clampf(p.gaze_y, -1.0f, 1.0f) * 20.0f;
+    if (total_yaw > 0.1f) {
+        add_pose(find_pose_demo_first("Eye_Right_Left_Left"), clampf(total_yaw / 24.0f, 0.0f, 1.25f));
+    } else if (total_yaw < -0.1f) {
+        add_pose(find_pose_demo_first("Eye_Right_Left_Right"), clampf(-total_yaw / 24.0f, 0.0f, 1.25f));
+    }
+    if (total_pitch > 0.1f) {
+        add_pose(find_pose_demo_first("Eye_Up_Down_Up"), clampf(total_pitch / 12.9f, 0.0f, 1.25f));
+    } else if (total_pitch < -0.1f) {
+        add_pose(find_pose_demo_first("Eye_Up_Down_Down"), clampf(-total_pitch / 25.0f, 0.0f, 1.25f));
+    }
+
+    e.active = (p.expression != FaceExpression::None) || (e.pose_count > 0) || (e.eyes_close > 1e-4f) || look_active;
+    return e;
+}
+
+void publish_status(bool look_active)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto& cdesc = kCharTable[static_cast<int>(g_rig.char_id)];
+    g_status.unsupported_pawn = g_rig.unsupported_pawn;
+    g_status.rig_ready = !g_rig.unsupported_pawn && g_rig.mesh_comp != nullptr &&
+                         (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0);
+    g_status.two_eyes = g_rig.two_eyes;
+    g_status.has_morphs = (g_rig.wink_target_count > 0);
+    g_status.has_eyes = (g_rig.bone_idx[facefx::FB_L_EYE] >= 0 || g_rig.bone_idx[facefx::FB_R_EYE] >= 0) &&
+                        g_rig.head_bone_idx >= 0;
+    g_status.look_at_active = look_active;
+    g_status.facial_bones_found = g_rig.facial_bones_found;
+    g_status.wink_morphs_found = g_rig.wink_target_count;
+    g_status.demo_poses_loaded = g_rig.demo_lib ? static_cast<int>(g_rig.demo_lib->poses.size()) : 0;
+    g_status.native_poses_loaded = g_rig.native_lib ? static_cast<int>(g_rig.native_lib->poses.size()) : 0;
+
+    snprintf(g_status.char_name, sizeof(g_status.char_name), "%s", cdesc.display_name);
+    snprintf(g_status.skel_name, sizeof(g_status.skel_name), "%s", g_rig.skel_name);
+    if (g_rig.demo_lib && g_rig.native_lib) {
+        snprintf(g_status.source_label, sizeof(g_status.source_label), "%s + %s",
+                 g_rig.native_lib->actor_name.c_str(), g_rig.demo_lib->actor_name.c_str());
+    } else if (g_rig.demo_lib) {
+        snprintf(g_status.source_label, sizeof(g_status.source_label), "%s", g_rig.demo_lib->actor_name.c_str());
+    } else if (g_rig.native_lib) {
+        snprintf(g_status.source_label, sizeof(g_status.source_label), "%s", g_rig.native_lib->actor_name.c_str());
+    } else {
+        g_status.source_label[0] = '\0';
+    }
+}
+
+}  // namespace
+
+void face_install_hooks()
+{
+    void* addr = globals().anim_tree_get_active_morphs_addr;
+    if (addr && !g_animtree_morph_hooked) {
+        if (MH_CreateHook(addr, reinterpret_cast<void*>(&hook_animtree_get_active_morphs),
+                          reinterpret_cast<void**>(&g_orig_animtree_get_active_morphs)) == MH_OK &&
+            MH_EnableHook(addr) == MH_OK) {
+            g_animtree_morph_hooked = true;
+            log_printf("[ue3/face] Hooked UAnimTree::GetActiveMorphs at %p", addr);
+        } else {
+            log_printf("[ue3/face] Warning: Failed to hook UAnimTree::GetActiveMorphs (will fallback to MorphNode)");
+        }
+    }
+}
+
+void face_remove_hooks()
+{
+    g_eval.active = false;
+    if (g_animtree_morph_hooked && globals().anim_tree_get_active_morphs_addr) {
+        MH_DisableHook(globals().anim_tree_get_active_morphs_addr);
+        g_animtree_morph_hooked = false;
+    }
+    for (int i = 0; i < kMaxBoneHookSlots; i++) {
+        if (g_bone_hook_targets[i]) {
+            MH_DisableHook(g_bone_hook_targets[i]);
+            g_bone_hook_targets[i] = nullptr;
+        }
+    }
+    for (int i = 0; i < kMaxMorphHookSlots; i++) {
+        if (g_morph_hook_targets[i]) {
+            MH_DisableHook(g_morph_hook_targets[i]);
+            g_morph_hook_targets[i] = nullptr;
+        }
+    }
+    g_rig.clear();
+}
+
+void face_on_photomode_exit()
+{
+    face_reset_all();
+    g_req_exit_flush.store(true, std::memory_order_release);
+}
+
+void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool world_frozen)
+{
+    const bool exit_flush = g_req_exit_flush.exchange(false, std::memory_order_acq_rel);
+    if (!photomode_active && !exit_flush && !g_was_active) return;
+
+    if (!is_reflection_ready()) return;
+
+    const auto& off = offsets();
+    if (off.pawn_mesh_off < 0 || off.skel_comp_mesh_off < 0 || off.skel_comp_anims_off < 0) return;
+
+    void* cur_pawn = is_valid_uobject(pawn) ? pawn : find_player_pawn();
+    void* mesh_comp = nullptr;
+    void* skel_mesh = nullptr;
+    void* anim_tree = nullptr;
+
+    if (is_valid_uobject(cur_pawn)) {
+        memcpy(&mesh_comp, reinterpret_cast<const uint8_t*>(cur_pawn) + off.pawn_mesh_off, sizeof(mesh_comp));
+        if (is_valid_uobject(mesh_comp)) {
+            memcpy(&skel_mesh, reinterpret_cast<const uint8_t*>(mesh_comp) + off.skel_comp_mesh_off, sizeof(skel_mesh));
+            memcpy(&anim_tree, reinterpret_cast<const uint8_t*>(mesh_comp) + off.skel_comp_anims_off, sizeof(anim_tree));
+            if (!is_valid_uobject(skel_mesh)) skel_mesh = nullptr;
+            if (!is_valid_uobject(anim_tree)) anim_tree = nullptr;
+        } else {
+            mesh_comp = nullptr;
+        }
+    }
+
+    bool rig_changed = false;
+    if (mesh_comp != g_rig.mesh_comp || skel_mesh != g_rig.skel_mesh || anim_tree != g_rig.anim_tree) {
+        if (mesh_comp && skel_mesh && anim_tree) {
+            safe_scan_rig(cur_pawn, mesh_comp, skel_mesh, anim_tree);
+            // If switching to a 1-eyed character, clear right-eye blink param
+            if (!g_rig.two_eyes) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_params.blink_right != 0.0f) {
+                    g_params.blink_right = 0.0f;
+                    g_params_gen.fetch_add(1, std::memory_order_release);
+                }
+            }
+        } else {
+            g_rig.clear();
+        }
+        rig_changed = true;
+    }
+
+    FaceParams params{};
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        params = g_params;
+        gen = g_params_gen.load(std::memory_order_acquire);
+    }
+
+    const bool rig_ok = !g_rig.unsupported_pawn && g_rig.mesh_comp != nullptr && g_rig.mesh_comp == mesh_comp &&
+                        (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0);
+
+    bool dirty = (gen != g_applied_gen) || rig_changed || exit_flush;
+
+    bool look_active = false;
+    if (rig_ok && params.look_at_camera && cam_loc) {
+        float yaw = 0.0f, pitch = 0.0f;
+        if (compute_eyes_look_at_camera(mesh_comp, cam_loc, yaw, pitch)) {
+            look_active = true;
+            if (!g_look_valid || fabsf(yaw - g_look_yaw) > 0.08f || fabsf(pitch - g_look_pitch) > 0.08f) {
+                g_look_yaw = yaw;
+                g_look_pitch = pitch;
+                g_look_valid = true;
+                dirty = true;
+            }
+        }
+    } else if (g_look_valid) {
+        g_look_valid = false;
+        dirty = true;
+    }
+
+    if (rig_ok) {
+        g_eval = build_eval_state(params, look_active, g_look_yaw, g_look_pitch);
+    } else {
+        g_eval.active = false;
+    }
+
+    if (photomode_active || exit_flush) {
+        publish_status(look_active);
+    }
+
+    const bool need_flush = rig_ok && dirty && (g_eval.active || g_was_active || exit_flush);
+    if (need_flush && (world_frozen || exit_flush)) {
+        safe_force_skel_update(mesh_comp);
+    }
+
+    g_applied_gen = gen;
+    g_was_active = g_eval.active;
+}
+
+}  // namespace ue3
+
+FaceParams face_get_params()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    return ue3::g_params;
+}
+
+void face_set_params(const FaceParams& params)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_params = params;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_reset_overrides()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    const FaceExpression keep_expr = ue3::g_params.expression;
+    const float keep_int = ue3::g_params.expression_intensity;
+    ue3::g_params = FaceParams{};
+    ue3::g_params.expression = keep_expr;
+    ue3::g_params.expression_intensity = keep_int;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_reset_all()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_params = FaceParams{};
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+FaceUiStatus face_get_status()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    return ue3::g_status;
+}
+
+}  // namespace dod3

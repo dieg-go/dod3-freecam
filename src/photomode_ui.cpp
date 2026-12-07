@@ -3,6 +3,7 @@
 #include "input.h"
 #include "log.h"
 #include "overlay.h"
+#include "ue3/face.h"
 #include <windows.h>
 #include <xinput.h>
 #include <imgui.h>
@@ -124,6 +125,135 @@ void draw_controls_tab(const FreeCamUiState& st)
     }
 }
 
+void draw_face_tab()
+{
+    const FaceUiStatus st = face_get_status();
+
+    if (st.unsupported_pawn) {
+        ImGui::TextDisabled("Character: %s (%s)", st.char_name[0] ? st.char_name : "Unknown",
+                            st.skel_name[0] ? st.skel_name : "-");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Face expressions are only supported for playable humanoid characters.");
+        return;
+    }
+
+    if (!st.rig_ready) {
+        ImGui::TextDisabled("Waiting for playable character rig...");
+        return;
+    }
+
+    // Character & FaceFX status header
+    ImGui::Text("%s", st.char_name[0] ? st.char_name : "Playable Character");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%s | %s)", st.skel_name[0] ? st.skel_name : "?",
+                        st.two_eyes ? "2 Eyes" : "1 Eye / Flower");
+    ImGui::TextDisabled("Poses: %d cutscene + %d native | Wink morphs: %d",
+                        st.demo_poses_loaded, st.native_poses_loaded, st.wink_morphs_found);
+    if (st.source_label[0]) {
+        ImGui::TextDisabled("Source: %s", st.source_label);
+    }
+
+    ImGui::Separator();
+
+    FaceParams p = face_get_params();
+    bool changed = false;
+
+    // 1. Full-Face Expression Preset
+    ImGui::TextUnformatted("Expression");
+    if (ImGui::BeginCombo("Preset", face_expression_name(p.expression))) {
+        for (int i = 0; i < static_cast<int>(FaceExpression::Count); i++) {
+            const auto e = static_cast<FaceExpression>(i);
+            const bool selected = (p.expression == e);
+            if (ImGui::Selectable(face_expression_name(e), selected)) {
+                p.expression = e;
+                changed = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    const bool has_weighted_expr = (p.expression != FaceExpression::None && p.expression != FaceExpression::NeutralOpen);
+    ImGui::BeginDisabled(!has_weighted_expr);
+    if (ImGui::SliderFloat("Intensity", &p.expression_intensity, 0.0f, 1.5f, "%.2f")) changed = true;
+    ImGui::EndDisabled();
+
+    if (ImGui::Button("Reset Overrides")) {
+        face_reset_overrides();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset All")) {
+        face_reset_all();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 2. Mix & Match (FaceFX Eye_* and Mouth_* Presets)
+    ImGui::TextUnformatted("Mix & Match");
+    if (ImGui::BeginCombo("Eyes", face_eye_preset_name(p.eye_preset))) {
+        for (int i = 0; i < static_cast<int>(FaceEyePreset::Count); i++) {
+            const auto e = static_cast<FaceEyePreset>(i);
+            const bool selected = (p.eye_preset == e);
+            if (ImGui::Selectable(face_eye_preset_name(e), selected)) {
+                p.eye_preset = e;
+                changed = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::BeginDisabled(p.eye_preset == FaceEyePreset::None);
+    if (ImGui::SliderFloat("Eyes Intensity", &p.eye_intensity, 0.0f, 1.5f, "%.2f")) changed = true;
+    ImGui::EndDisabled();
+
+    if (ImGui::BeginCombo("Mouth", face_mouth_preset_name(p.mouth_preset))) {
+        for (int i = 0; i < static_cast<int>(FaceMouthPreset::Count); i++) {
+            const auto m = static_cast<FaceMouthPreset>(i);
+            const bool selected = (p.mouth_preset == m);
+            if (ImGui::Selectable(face_mouth_preset_name(m), selected)) {
+                p.mouth_preset = m;
+                changed = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::BeginDisabled(p.mouth_preset == FaceMouthPreset::None);
+    if (ImGui::SliderFloat("Mouth Intensity", &p.mouth_intensity, 0.0f, 1.5f, "%.2f")) changed = true;
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+
+    // 3. Blink & Wink
+    ImGui::TextUnformatted("Blink & Wink");
+    ImGui::BeginDisabled(!st.has_morphs);
+    if (ImGui::SliderFloat("Eyes Close", &p.eyes_close, 0.0f, 1.0f, "%.2f")) changed = true;
+    ImGui::EndDisabled();
+
+    if (ImGui::SliderFloat("Blink Left", &p.blink_left, 0.0f, 1.0f, "%.2f")) changed = true;
+    if (st.two_eyes) {
+        if (ImGui::SliderFloat("Blink Right", &p.blink_right, 0.0f, 1.0f, "%.2f")) changed = true;
+    }
+
+    ImGui::Separator();
+
+    // 4. Eye Gaze
+    ImGui::TextUnformatted("Eye Gaze");
+    ImGui::BeginDisabled(!st.has_eyes);
+    if (ImGui::Checkbox("Eyes Look at Camera", &p.look_at_camera)) changed = true;
+    const char* gx_lbl = p.look_at_camera ? "Gaze Offset X" : "Gaze X";
+    const char* gy_lbl = p.look_at_camera ? "Gaze Offset Y" : "Gaze Y";
+    if (ImGui::SliderFloat(gx_lbl, &p.gaze_x, -1.0f, 1.0f, "%.2f")) changed = true;
+    if (ImGui::SliderFloat(gy_lbl, &p.gaze_y, -1.0f, 1.0f, "%.2f")) changed = true;
+    ImGui::EndDisabled();
+
+    if (changed) {
+        face_set_params(p);
+    }
+}
+
 }  // namespace
 
 void photomode_ui_poll()
@@ -161,6 +291,7 @@ void photomode_ui_draw()
 {
     ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(390.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 120.0f), ImVec2(640.0f, 820.0f));
 
     bool open = true;
     if (ImGui::Begin("Photo Mode", &open)) {
@@ -182,6 +313,10 @@ void photomode_ui_draw()
         if (ImGui::BeginTabBar("PhotoModeTabs")) {
             if (ImGui::BeginTabItem("Controls")) {
                 draw_controls_tab(st);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Face")) {
+                draw_face_tab();
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

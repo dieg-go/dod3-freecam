@@ -167,6 +167,7 @@ void set_active(bool on)
                    (double)g_roll, (double)g_fov, (double)g_speed, g_frozen ? 1 : 0,
                    g_hud_hidden.load(std::memory_order_relaxed) ? 0 : 1);
     } else {
+        ue3_face_on_photomode_exit();
         if (g_frozen) {
             ue3_set_world_frozen(false, g_pawn);
             g_frozen = false;
@@ -418,7 +419,10 @@ bool freecam_on_pov(bool is_gameplay, void* pawn, FreeCamPov* pov)
         }
     }
 
-    if (!g_active.load(std::memory_order_relaxed)) return false;
+    const bool active_now = g_active.load(std::memory_order_relaxed);
+    ue3_face_tick(g_pawn, active_now ? g_loc : pov->location, active_now, g_frozen);
+
+    if (!active_now) return false;
 
     pov->location[0] = g_loc[0];
     pov->location[1] = g_loc[1];

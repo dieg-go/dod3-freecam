@@ -1,4 +1,5 @@
 #include "ue3/camera.h"
+#include "ue3/dof.h"
 #include "ue3/hud.h"
 #include "ue3/reflect.h"
 #include "ue3/scanner.h"
@@ -139,6 +140,7 @@ void* __fastcall hook_calc_scene_view(void* local_player, void* view_family, flo
 
     const bool override_now = g_pov_cb(is_gameplay, is_gameplay ? target : nullptr, &pov);
     hud_sync_visibility();
+    dof_pre_calc_scene_view(local_player, is_gameplay ? target : nullptr, pov, override_now);
     if (override_now) {
         g_csv_override_pov = pov;
         g_csv_override_active = true;

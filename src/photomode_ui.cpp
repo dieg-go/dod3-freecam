@@ -3,6 +3,7 @@
 #include "input.h"
 #include "log.h"
 #include "overlay.h"
+#include "ue3/dof.h"
 #include "ue3/face.h"
 #include "ue3/facefx_loader.h"
 #include <windows.h>
@@ -305,6 +306,125 @@ void draw_face_tab()
     }
 }
 
+void draw_dof_tab()
+{
+    const DofUiStatus st = dof_get_status();
+    if (!st.ready) {
+        ImGui::TextDisabled("Waiting for UE3 post-process reflection...");
+        return;
+    }
+
+    DofParams p = dof_get_params();
+    bool changed = false;
+
+    // 1. Mode selector
+    ImGui::TextUnformatted("Depth of Field Mode");
+    int mode = static_cast<int>(p.mode);
+    if (ImGui::RadioButton("Game Default", &mode, static_cast<int>(DofMode::GameDefault))) changed = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Off", &mode, static_cast<int>(DofMode::Disabled))) changed = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Custom", &mode, static_cast<int>(DofMode::Custom))) changed = true;
+    if (changed) {
+        p.mode = static_cast<DofMode>(mode);
+    }
+
+    ImGui::Separator();
+
+    // 2. Quick Presets & Actions
+    ImGui::TextUnformatted("Presets");
+    if (ImGui::Button("Portrait")) {
+        dof_apply_preset(DofPreset::Portrait);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cinematic")) {
+        dof_apply_preset(DofPreset::Cinematic);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Macro")) {
+        dof_apply_preset(DofPreset::Macro);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Off##preset")) {
+        dof_apply_preset(DofPreset::Off);
+        return;
+    }
+
+    if (ImGui::Button("Sample Game DOF")) {
+        dof_request_sample_game();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##dof")) {
+        dof_reset();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 3. Focus controls (active only in Custom mode)
+    const bool custom = (p.mode == DofMode::Custom);
+    ImGui::BeginDisabled(!custom);
+
+    ImGui::TextUnformatted("Focus");
+    if (ImGui::Checkbox("Auto-Focus on Character", &p.auto_focus)) {
+        // When disabling Auto-Focus, seed manual distance with the current live focus distance
+        if (!p.auto_focus && st.live_focus_distance >= 10.0f) {
+            p.focus_distance = st.live_focus_distance;
+        }
+        changed = true;
+    }
+
+    if (p.auto_focus) {
+        if (st.auto_focus_has_target) {
+            ImGui::TextDisabled("Target: %s (%.1f u)", st.auto_focus_using_head ? "Head" : "Character",
+                                st.live_focus_distance);
+        } else {
+            ImGui::TextDisabled("Target: None (using manual distance %.1f u)", p.focus_distance);
+        }
+        if (ImGui::SliderFloat("Focus Offset", &p.focus_offset, -500.0f, 500.0f, "%+.1f")) changed = true;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0##dof_offset")) {
+            p.focus_offset = 0.0f;
+            changed = true;
+        }
+    } else {
+        if (ImGui::SliderFloat("Focus Distance", &p.focus_distance, 10.0f, 10000.0f, "%.1f",
+                               ImGuiSliderFlags_Logarithmic)) {
+            changed = true;
+        }
+    }
+
+    if (ImGui::SliderFloat("Focus Inner Radius", &p.focus_inner_radius, 5.0f, 5000.0f, "%.1f",
+                           ImGuiSliderFlags_Logarithmic)) {
+        changed = true;
+    }
+
+    ImGui::Separator();
+
+    // 4. Blur & Bokeh controls
+    ImGui::TextUnformatted("Blur & Bokeh");
+    if (ImGui::SliderFloat("Blur Kernel Size", &p.blur_kernel_size, 0.0f, 64.0f, "%.1f")) changed = true;
+    if (ImGui::SliderFloat("Falloff Exponent", &p.falloff_exponent, 0.5f, 8.0f, "%.2f")) changed = true;
+    if (ImGui::SliderFloat("Max Far Blur", &p.max_far_blur, 0.0f, 1.0f, "%.2f")) changed = true;
+    if (ImGui::SliderFloat("Max Near Blur", &p.max_near_blur, 0.0f, 1.0f, "%.2f")) changed = true;
+    if (ImGui::SliderFloat("Min Blur", &p.min_blur, 0.0f, 1.0f, "%.2f")) changed = true;
+
+    ImGui::EndDisabled();
+
+    if (changed) {
+        dof_set_params(p);
+    }
+
+    ImGui::Separator();
+    ImGui::TextDisabled("Game DOF: %s | Dist %.0f | Rad %.0f | Kernel %.1f", st.game_dof_enabled ? "ON" : "OFF",
+                        st.game_focus_distance, st.game_inner_radius, st.game_blur_kernel);
+    ImGui::TextDisabled("Note: Requires DOF enabled in game graphics settings.");
+}
+
 void draw_face_editor_window()
 {
     if (!g_editor_open || !face_is_editor_enabled()) return;
@@ -549,6 +669,10 @@ void photomode_ui_draw()
             }
             if (ImGui::BeginTabItem("Face")) {
                 draw_face_tab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("DOF")) {
+                draw_dof_tab();
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

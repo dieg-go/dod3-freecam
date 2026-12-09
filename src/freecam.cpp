@@ -167,6 +167,7 @@ void set_active(bool on)
                    (double)g_roll, (double)g_fov, (double)g_speed, g_frozen ? 1 : 0,
                    g_hud_hidden.load(std::memory_order_relaxed) ? 0 : 1);
     } else {
+        ue3_dof_on_photomode_exit();
         ue3_face_on_photomode_exit();
         if (g_frozen) {
             ue3_set_world_frozen(false, g_pawn);

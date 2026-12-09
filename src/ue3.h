@@ -28,4 +28,7 @@ bool ue3_get_actor_location(void* actor, float out_loc[3]);
 void ue3_face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool world_frozen);
 void ue3_face_on_photomode_exit();
 
+// Photo Mode DOF subsystem (restores original game DOF on exit).
+void ue3_dof_on_photomode_exit();
+
 }  // namespace dod3

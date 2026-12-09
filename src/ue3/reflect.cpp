@@ -224,6 +224,120 @@ void run_reflection_discovery_impl()
         }
     }
 
+    // LocalPlayer / CurrentPostProcessVolumeInfo / PostProcessSettings / DOFEffect (for Photo Mode DOF)
+    if (void* p = find_property_in_struct(cls_world_info, "WorldPostProcessChain")) {
+        g_offsets.wi_world_pp_chain_off = get_prop_offset(p);
+    }
+    if (void* cls_lp = find_class_by_name("LocalPlayer")) {
+        if (void* p = find_property_in_struct(cls_lp, "CurrentPPInfo")) {
+            g_offsets.lp_current_pp_info_off = get_prop_offset(p);
+        }
+        if (void* p = find_property_in_struct(cls_lp, "PlayerPostProcess")) {
+            g_offsets.lp_player_pp_off = get_prop_offset(p);
+        }
+        if (void* p = find_property_in_struct(cls_lp, "PlayerPostProcessChains")) {
+            g_offsets.lp_player_pp_chains_off = get_prop_offset(p);
+        }
+    }
+    if (void* cls_ppc = find_class_by_name("PostProcessChain")) {
+        if (void* p = find_property_in_struct(cls_ppc, "Effects")) {
+            g_offsets.pp_chain_effects_off = get_prop_offset(p);
+        }
+    }
+    if (void* cls_ppe = find_class_by_name("PostProcessEffect")) {
+        if (void* p = find_property_in_struct(cls_ppe, "bShowInGame")) {
+            g_offsets.ppe_show_in_game_off = get_prop_offset(p);
+            g_offsets.ppe_show_in_game_mask = get_bool_bitmask(p);
+        }
+        if (void* p = find_property_in_struct(cls_ppe, "bUseWorldSettings")) {
+            g_offsets.ppe_use_world_settings_off = get_prop_offset(p);
+            g_offsets.ppe_use_world_settings_mask = get_bool_bitmask(p);
+        }
+        if (void* p = find_property_in_struct(cls_ppe, "EffectName")) {
+            g_offsets.ppe_effect_name_off = get_prop_offset(p);
+        }
+    }
+    if (void* cls_dof = find_class_by_name("DOFEffect")) {
+        if (void* p = find_property_in_struct(cls_dof, "FalloffExponent"))
+            g_offsets.dof_eff_falloff_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "BlurKernelSize"))
+            g_offsets.dof_eff_blur_kernel_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "MaxNearBlurAmount"))
+            g_offsets.dof_eff_max_near_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "MinBlurAmount"))
+            g_offsets.dof_eff_min_blur_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "MaxFarBlurAmount"))
+            g_offsets.dof_eff_max_far_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "FocusType"))
+            g_offsets.dof_eff_focus_type_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "FocusInnerRadius"))
+            g_offsets.dof_eff_focus_inner_radius_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "FocusDistance"))
+            g_offsets.dof_eff_focus_distance_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_dof, "FocusPosition"))
+            g_offsets.dof_eff_focus_position_off = get_prop_offset(p);
+    }
+    if (void* st_ppi = find_struct_by_name("CurrentPostProcessVolumeInfo")) {
+        if (void* p = find_property_in_struct(st_ppi, "LastSettings")) {
+            g_offsets.pp_info_last_settings_off = get_prop_offset(p);
+        }
+    }
+    if (void* st_pp = find_struct_by_name("PostProcessSettings")) {
+        auto get_bool = [&](const char* name, int& off, uint32_t& mask) {
+            if (void* p = find_property_in_struct(st_pp, name)) {
+                off = get_prop_offset(p);
+                mask = get_bool_bitmask(p);
+            }
+        };
+        auto get_off = [&](const char* name, int& off) {
+            if (void* p = find_property_in_struct(st_pp, name)) {
+                off = get_prop_offset(p);
+            }
+        };
+
+        get_bool("bEnableDOF", g_offsets.pp_enable_dof_off, g_offsets.pp_enable_dof_mask);
+        get_bool("bOverride_EnableDOF", g_offsets.pp_ovr_enable_dof_off, g_offsets.pp_ovr_enable_dof_mask);
+
+        get_off("DOF_FalloffExponent", g_offsets.pp_dof_falloff_off);
+        get_bool("bOverride_DOF_FalloffExponent", g_offsets.pp_ovr_dof_falloff_off, g_offsets.pp_ovr_dof_falloff_mask);
+
+        get_off("DOF_BlurKernelSize", g_offsets.pp_dof_blur_kernel_off);
+        get_bool("bOverride_DOF_BlurKernelSize", g_offsets.pp_ovr_dof_blur_kernel_off,
+                 g_offsets.pp_ovr_dof_blur_kernel_mask);
+
+        get_off("DOF_MaxNearBlurAmount", g_offsets.pp_dof_max_near_off);
+        get_bool("bOverride_DOF_MaxNearBlurAmount", g_offsets.pp_ovr_dof_max_near_off,
+                 g_offsets.pp_ovr_dof_max_near_mask);
+
+        get_off("DOF_MinBlurAmount", g_offsets.pp_dof_min_blur_off);
+        get_bool("bOverride_DOF_MinBlurAmount", g_offsets.pp_ovr_dof_min_blur_off,
+                 g_offsets.pp_ovr_dof_min_blur_mask);
+
+        get_off("DOF_MaxFarBlurAmount", g_offsets.pp_dof_max_far_off);
+        get_bool("bOverride_DOF_MaxFarBlurAmount", g_offsets.pp_ovr_dof_max_far_off,
+                 g_offsets.pp_ovr_dof_max_far_mask);
+
+        get_off("DOF_FocusType", g_offsets.pp_dof_focus_type_off);
+        get_bool("bOverride_DOF_FocusType", g_offsets.pp_ovr_dof_focus_type_off,
+                 g_offsets.pp_ovr_dof_focus_type_mask);
+
+        get_off("DOF_FocusInnerRadius", g_offsets.pp_dof_focus_inner_radius_off);
+        get_bool("bOverride_DOF_FocusInnerRadius", g_offsets.pp_ovr_dof_focus_inner_radius_off,
+                 g_offsets.pp_ovr_dof_focus_inner_radius_mask);
+
+        get_off("DOF_FocusDistance", g_offsets.pp_dof_focus_distance_off);
+        get_bool("bOverride_DOF_FocusDistance", g_offsets.pp_ovr_dof_focus_distance_off,
+                 g_offsets.pp_ovr_dof_focus_distance_mask);
+
+        get_off("DOF_FocusPosition", g_offsets.pp_dof_focus_position_off);
+        get_bool("bOverride_DOF_FocusPosition", g_offsets.pp_ovr_dof_focus_position_off,
+                 g_offsets.pp_ovr_dof_focus_position_mask);
+
+        get_off("DOF_InterpolationDuration", g_offsets.pp_dof_interp_dur_off);
+        get_bool("bOverride_DOF_InterpolationDuration", g_offsets.pp_ovr_dof_interp_dur_off,
+                 g_offsets.pp_ovr_dof_interp_dur_mask);
+    }
+
     // Resolve USqex03GameBGMManager::SetForcePauseAudio via exec thunk vtable call (FF 90 <disp32>)
     if (g_globals.exec_set_force_pause_audio_addr && !g_globals.set_force_pause_audio) {
         const auto* code = reinterpret_cast<const uint8_t*>(g_globals.exec_set_force_pause_audio_addr);
@@ -286,6 +400,21 @@ void run_reflection_discovery_impl()
                g_offsets.facefx_raw_actor_bytes_off, g_offsets.anim_tree_root_morph_nodes_off,
                g_offsets.morph_set_targets_off, g_offsets.morph_set_base_mesh_off,
                g_globals.skel_mesh_ref_skeleton_off);
+    log_printf("[ue3] DOF/PP: CurrentPPInfo=+0x%X LastSettings=+0x%X | bEnableDOF=+0x%X(0x%X) "
+               "bOvrEnableDOF=+0x%X(0x%X) Dist=+0x%X Rad=+0x%X Kernel=+0x%X Falloff=+0x%X Near=+0x%X Far=+0x%X",
+               g_offsets.lp_current_pp_info_off, g_offsets.pp_info_last_settings_off,
+               g_offsets.pp_enable_dof_off, g_offsets.pp_enable_dof_mask,
+               g_offsets.pp_ovr_enable_dof_off, g_offsets.pp_ovr_enable_dof_mask,
+               g_offsets.pp_dof_focus_distance_off, g_offsets.pp_dof_focus_inner_radius_off,
+               g_offsets.pp_dof_blur_kernel_off, g_offsets.pp_dof_falloff_off,
+               g_offsets.pp_dof_max_near_off, g_offsets.pp_dof_max_far_off);
+    log_printf("[ue3] DOFEffect: PlayerPP=+0x%X Chains=+0x%X WorldPP=+0x%X Effects=+0x%X | "
+               "ShowInGame=+0x%X(0x%X) UseWorld=+0x%X(0x%X) Dist=+0x%X Rad=+0x%X Kernel=+0x%X Falloff=+0x%X",
+               g_offsets.lp_player_pp_off, g_offsets.lp_player_pp_chains_off, g_offsets.wi_world_pp_chain_off,
+               g_offsets.pp_chain_effects_off, g_offsets.ppe_show_in_game_off, g_offsets.ppe_show_in_game_mask,
+               g_offsets.ppe_use_world_settings_off, g_offsets.ppe_use_world_settings_mask,
+               g_offsets.dof_eff_focus_distance_off, g_offsets.dof_eff_focus_inner_radius_off,
+               g_offsets.dof_eff_blur_kernel_off, g_offsets.dof_eff_falloff_off);
     log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d PostRender=%d",
                g_offsets.fname_update_camera, g_offsets.fname_player_tick, g_offsets.fname_get_fov_angle,
                g_offsets.fname_get_player_view_point, g_offsets.fname_post_render);
@@ -613,6 +742,58 @@ bool locate_engine_globals()
         log_printf("[ue3] RefSkeleton  = +0x%X (vtable: GetBoneAtoms=+0x%X GetActiveMorphs=+0x%X)",
                    g_globals.skel_mesh_ref_skeleton_off, g_globals.anim_node_get_bone_atoms_vtoff,
                    g_globals.morph_node_get_active_morphs_vtoff);
+    }
+
+    // 11. ULocalPlayer::OverridePostProcessSettings & ClearPostProcessSettingsOverride vtable offsets
+    //     and sizeof(FPostProcessSettings) (for Photo Mode DOF)
+    {
+        if (void* ex_opp = find_native_exec("ULocalPlayerexecOverridePostProcessSettings")) {
+            const auto* code = reinterpret_cast<const uint8_t*>(ex_opp);
+            for (size_t i = 0; i + 7 <= 0x110; i++) {
+                // mov r8d, sizeof(FPostProcessSettings) -> 41 B8 <imm32> (for appMemzero)
+                if (g_globals.pp_settings_size == 0 && code[i] == 0x41 && code[i + 1] == 0xB8) {
+                    uint32_t sz = 0;
+                    memcpy(&sz, code + i + 2, 4);
+                    if (sz >= 0x80 && sz <= 0x400) {
+                        g_globals.pp_settings_size = (int)sz;
+                    }
+                }
+                // call qword ptr [r8 + disp32] -> 41 FF 90 <disp32>
+                if (g_globals.lp_override_pp_vtoff < 0 && code[i] == 0x41 && code[i + 1] == 0xFF &&
+                    code[i + 2] == 0x90) {
+                    uint32_t disp = 0;
+                    memcpy(&disp, code + i + 3, 4);
+                    if (disp >= 0x100 && disp <= 0x800 && (disp & 7) == 0) {
+                        g_globals.lp_override_pp_vtoff = (int)disp;
+                    }
+                } else if (g_globals.lp_override_pp_vtoff < 0 && code[i] == 0xFF && code[i + 1] == 0x90) {
+                    uint32_t disp = 0;
+                    memcpy(&disp, code + i + 2, 4);
+                    if (disp >= 0x100 && disp <= 0x800 && (disp & 7) == 0) {
+                        g_globals.lp_override_pp_vtoff = (int)disp;
+                    }
+                }
+            }
+        }
+        if (void* ex_cpp = find_native_exec("ULocalPlayerexecClearPostProcessSettingsOverride")) {
+            const auto* code = reinterpret_cast<const uint8_t*>(ex_cpp);
+            for (size_t i = 0; i + 6 <= 0xA0; i++) {
+                if (code[i] == 0xFF && code[i + 1] == 0x90) {
+                    uint32_t disp = 0;
+                    memcpy(&disp, code + i + 2, 4);
+                    if (disp >= 0x100 && disp <= 0x800 && (disp & 7) == 0) {
+                        g_globals.lp_clear_pp_vtoff = (int)disp;
+                        break;
+                    }
+                }
+            }
+        }
+        if (g_globals.pp_settings_size <= 0) g_globals.pp_settings_size = 0x164;
+        if (g_globals.lp_override_pp_vtoff < 0) g_globals.lp_override_pp_vtoff = 0x270;
+        if (g_globals.lp_clear_pp_vtoff < 0) g_globals.lp_clear_pp_vtoff = 0x278;
+
+        log_printf("[ue3] PostProcess  = size=0x%X (vtable: OverridePP=+0x%X ClearPP=+0x%X)",
+                   g_globals.pp_settings_size, g_globals.lp_override_pp_vtoff, g_globals.lp_clear_pp_vtoff);
     }
 
     return true;

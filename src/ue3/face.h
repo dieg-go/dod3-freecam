@@ -149,4 +149,8 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
 // Reset overrides on Photo Mode exit (triggers a skeletal refresh if frozen).
 void face_on_photomode_exit();
 
+// Read the scanned playable character's head bone world position (game thread only).
+// Returns false if no humanoid rig with a head bone is currently active.
+bool face_get_head_world_pos(float out_pos[3]);
+
 }  // namespace dod3::ue3

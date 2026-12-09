@@ -52,6 +52,11 @@ struct EngineGlobals {
     int skel_mesh_ref_skeleton_off = -1;
     int anim_node_get_bone_atoms_vtoff = -1;
     int morph_node_get_active_morphs_vtoff = -1;
+
+    // Post-process / DOF overrides on ULocalPlayer
+    int lp_override_pp_vtoff = -1;
+    int lp_clear_pp_vtoff = -1;
+    int pp_settings_size = 0;
 };
 
 struct ReflectedOffsets {
@@ -92,6 +97,75 @@ struct ReflectedOffsets {
     int anim_tree_root_morph_nodes_off = -1; // UAnimTree::RootMorphNodes
     int morph_set_targets_off = -1;          // UMorphTargetSet::Targets
     int morph_set_base_mesh_off = -1;        // UMorphTargetSet::BaseSkelMesh
+
+    // LocalPlayer / PostProcessSettings / PostProcessChain / DOFEffect (for Photo Mode DOF)
+    int lp_current_pp_info_off = -1;         // ULocalPlayer::CurrentPPInfo
+    int lp_player_pp_off = -1;               // ULocalPlayer::PlayerPostProcess
+    int lp_player_pp_chains_off = -1;        // ULocalPlayer::PlayerPostProcessChains
+    int wi_world_pp_chain_off = -1;          // AWorldInfo::WorldPostProcessChain
+    int pp_chain_effects_off = -1;           // UPostProcessChain::Effects
+    int pp_info_last_settings_off = -1;      // FCurrentPostProcessVolumeInfo::LastSettings
+
+    // UPostProcessEffect / UDOFEffect direct properties (used when bUseWorldSettings == false)
+    int ppe_show_in_game_off = -1;
+    uint32_t ppe_show_in_game_mask = 0;
+    int ppe_use_world_settings_off = -1;
+    uint32_t ppe_use_world_settings_mask = 0;
+    int ppe_effect_name_off = -1;
+    int dof_eff_falloff_off = -1;
+    int dof_eff_blur_kernel_off = -1;
+    int dof_eff_max_near_off = -1;
+    int dof_eff_min_blur_off = -1;
+    int dof_eff_max_far_off = -1;
+    int dof_eff_focus_type_off = -1;
+    int dof_eff_focus_inner_radius_off = -1;
+    int dof_eff_focus_distance_off = -1;
+    int dof_eff_focus_position_off = -1;
+
+    int pp_enable_dof_off = -1;
+    uint32_t pp_enable_dof_mask = 0;
+    int pp_ovr_enable_dof_off = -1;
+    uint32_t pp_ovr_enable_dof_mask = 0;
+
+    int pp_dof_falloff_off = -1;
+    int pp_ovr_dof_falloff_off = -1;
+    uint32_t pp_ovr_dof_falloff_mask = 0;
+
+    int pp_dof_blur_kernel_off = -1;
+    int pp_ovr_dof_blur_kernel_off = -1;
+    uint32_t pp_ovr_dof_blur_kernel_mask = 0;
+
+    int pp_dof_max_near_off = -1;
+    int pp_ovr_dof_max_near_off = -1;
+    uint32_t pp_ovr_dof_max_near_mask = 0;
+
+    int pp_dof_min_blur_off = -1;
+    int pp_ovr_dof_min_blur_off = -1;
+    uint32_t pp_ovr_dof_min_blur_mask = 0;
+
+    int pp_dof_max_far_off = -1;
+    int pp_ovr_dof_max_far_off = -1;
+    uint32_t pp_ovr_dof_max_far_mask = 0;
+
+    int pp_dof_focus_type_off = -1;
+    int pp_ovr_dof_focus_type_off = -1;
+    uint32_t pp_ovr_dof_focus_type_mask = 0;
+
+    int pp_dof_focus_inner_radius_off = -1;
+    int pp_ovr_dof_focus_inner_radius_off = -1;
+    uint32_t pp_ovr_dof_focus_inner_radius_mask = 0;
+
+    int pp_dof_focus_distance_off = -1;
+    int pp_ovr_dof_focus_distance_off = -1;
+    uint32_t pp_ovr_dof_focus_distance_mask = 0;
+
+    int pp_dof_focus_position_off = -1;
+    int pp_ovr_dof_focus_position_off = -1;
+    uint32_t pp_ovr_dof_focus_position_mask = 0;
+
+    int pp_dof_interp_dur_off = -1;
+    int pp_ovr_dof_interp_dur_off = -1;
+    uint32_t pp_ovr_dof_interp_dur_mask = 0;
 
     // Cached FName indices
     int32_t fname_update_camera = -1;

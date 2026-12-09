@@ -1286,6 +1286,18 @@ void face_on_photomode_exit()
     g_req_exit_flush.store(true, std::memory_order_release);
 }
 
+bool face_get_head_world_pos(float out_pos[3])
+{
+    if (!out_pos) return false;
+    if (g_rig.unsupported_pawn || g_rig.head_bone_idx < 0 || !is_valid_uobject(g_rig.mesh_comp)) return false;
+    FMatrix head_m{};
+    if (!safe_get_bone_matrix(g_rig.mesh_comp, g_rig.head_bone_idx, head_m)) return false;
+    out_pos[0] = head_m.M[3][0];
+    out_pos[1] = head_m.M[3][1];
+    out_pos[2] = head_m.M[3][2];
+    return true;
+}
+
 void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool world_frozen)
 {
     const bool exit_flush = g_req_exit_flush.exchange(false, std::memory_order_acq_rel);

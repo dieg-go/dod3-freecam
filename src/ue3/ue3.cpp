@@ -1,5 +1,6 @@
 #include "ue3.h"
 #include "ue3/camera.h"
+#include "ue3/dof.h"
 #include "ue3/face.h"
 #include "ue3/hud.h"
 #include "ue3/reflect.h"
@@ -25,6 +26,7 @@ bool ue3_init(PovCallback pov_cb, HudHiddenCallback hud_cb)
 
 void ue3_shutdown()
 {
+    ue3::dof_on_photomode_exit();
     ue3::face_remove_hooks();
     ue3::hud_restore();
     ue3::time_set_world_frozen(false, nullptr);
@@ -47,5 +49,7 @@ void ue3_face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bo
 }
 
 void ue3_face_on_photomode_exit() { ue3::face_on_photomode_exit(); }
+
+void ue3_dof_on_photomode_exit() { ue3::dof_on_photomode_exit(); }
 
 }  // namespace dod3

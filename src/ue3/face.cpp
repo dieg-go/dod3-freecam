@@ -162,6 +162,7 @@ enum class CharId : int {
 
 struct CharDescriptor {
     CharId id = CharId::Unknown;
+    const char* key = "Unknown";
     const char* display_name = "Unknown";
     bool two_eyes = false;
     bool unsupported = false;
@@ -170,17 +171,63 @@ struct CharDescriptor {
 };
 
 const CharDescriptor kCharTable[static_cast<int>(CharId::Count)] = {
-    { CharId::Unknown,      "Unknown",          true,  false, nullptr, nullptr },
-    { CharId::Zero,         "Zero",             false, false, L"Sqex03Game\\CookedPCConsole\\Sqex03GameData.upk",     "FaceFX_PL_00" },
-    { CharId::ZeroPrologue, "Zero (Prologue)",  true,  false, L"Sqex03Game\\CookedPCConsole\\PL_01_SF.upk",           "FaceFX_PL_01" },
-    { CharId::One,          "One",              true,  false, L"DLC\\ADDSCENARIO00001\\SS_000_DLC_SF.upk",            "FaceFX_SS_00" },
-    { CharId::Two,          "Two",              true,  false, L"DLC\\ADDSCENARIO00002\\SS_002_DLC_SF.upk",            "FaceFX_SS_02" },
-    { CharId::Three,        "Three",            true,  false, L"DLC\\ADDSCENARIO00003\\SS_003_DLC_SF.upk",            "FaceFX_SS_03" },
-    { CharId::Four,         "Four",             true,  false, L"DLC\\ADDSCENARIO00004\\SS_004_DLC_SF.upk",            "FaceFX_SS_04" },
-    { CharId::Five,         "Five",             true,  false, L"DLC\\ADDSCENARIO00005\\SS_005_DLC_SF.upk",            "FaceFX_SS_05" },
-    { CharId::BrotherOne,   "Brother One",      true,  false, L"DLC\\ADDSCENARIO00001\\SS_001_DLC_SF.upk",            "FaceFX_SS_01" },
-    { CharId::Dragon,       "Dragon",           true,  true,  nullptr, nullptr },
+    { CharId::Unknown,      "Unknown",      "Unknown",          true,  false, nullptr, nullptr },
+    { CharId::Zero,         "Zero",         "Zero",             false, false, L"Sqex03Game\\CookedPCConsole\\Sqex03GameData.upk",     "FaceFX_PL_00" },
+    { CharId::ZeroPrologue, "ZeroPrologue", "Zero (Prologue)",  true,  false, L"Sqex03Game\\CookedPCConsole\\PL_01_SF.upk",           "FaceFX_PL_01" },
+    { CharId::One,          "One",          "One",              true,  false, L"DLC\\ADDSCENARIO00001\\SS_000_DLC_SF.upk",            "FaceFX_SS_00" },
+    { CharId::Two,          "Two",          "Two",              true,  false, L"DLC\\ADDSCENARIO00002\\SS_002_DLC_SF.upk",            "FaceFX_SS_02" },
+    { CharId::Three,        "Three",        "Three",            true,  false, L"DLC\\ADDSCENARIO00003\\SS_003_DLC_SF.upk",            "FaceFX_SS_03" },
+    { CharId::Four,         "Four",         "Four",             true,  false, L"DLC\\ADDSCENARIO00004\\SS_004_DLC_SF.upk",            "FaceFX_SS_04" },
+    { CharId::Five,         "Five",         "Five",             true,  false, L"DLC\\ADDSCENARIO00005\\SS_005_DLC_SF.upk",            "FaceFX_SS_05" },
+    { CharId::BrotherOne,   "BrotherOne",   "Brother One",      true,  false, L"DLC\\ADDSCENARIO00001\\SS_001_DLC_SF.upk",            "FaceFX_SS_01" },
+    { CharId::Dragon,       "Dragon",       "Dragon",           true,  true,  nullptr, nullptr },
 };
+
+constexpr const char* kEditablePoses[] = {
+    "Idle_1",
+    "Smile_All1",
+    "Smile_All2",
+    "Laugh_All1",
+    "Sad_All1",
+    "Shout_All1",
+    "Eye_Happy",
+    "Eye_Angry",
+    "Eye_Sad",
+    "Eye_Surprise",
+    "Eye_Disgust",
+    "Mouth_Smile1",
+    "Mouth_Smile2",
+    "Mouth_Smile3",
+    "Mouth_Laugh1",
+    "Mouth_Laugh2",
+    "Mouth_Shout",
+    "Mouth_Clench",
+    "Mouth_Disgust",
+    "open",
+    "Blink_Left",
+    "Blink_Right",
+    "Eye_Right_Left_Left",
+    "Eye_Right_Left_Right",
+    "Eye_Up_Down_Up",
+    "Eye_Up_Down_Down",
+};
+constexpr int kEditablePoseCount = static_cast<int>(sizeof(kEditablePoses) / sizeof(kEditablePoses[0]));
+
+std::wstring g_overrides_path;
+std::atomic<bool> g_editor_enabled{ false };
+facefx::OverrideMap g_overrides;  // guarded by g_mu
+
+struct EditorState {
+    bool open = false;
+    bool solo_preview = true;
+    bool is_modified = false;
+    std::string char_key;
+    std::string pose_name;
+    FaceBoneEdit bones[facefx::FB_Count] = {};
+    FaceBoneEdit stock_bones[facefx::FB_Count] = {};
+};
+EditorState g_editor;  // guarded by g_mu
+static_assert(kFaceBoneCount == facefx::FB_Count, "kFaceBoneCount must match facefx::FB_Count");
 
 std::wstring g_game_root;
 bool g_game_root_init = false;
@@ -396,7 +443,7 @@ struct ScannedRig {
 };
 
 struct ActivePoseEntry {
-    const facefx::PoseData* pose = nullptr;
+    facefx::PoseData pose;
     float weight = 0.0f;
 };
 
@@ -454,11 +501,11 @@ void apply_facial_bones(TArray<FBoneAtom>* atoms)
     }
 
     for (int pi = 0; pi < g_eval.pose_count; pi++) {
-        const facefx::PoseData* pose = g_eval.poses[pi].pose;
+        const facefx::PoseData& pose = g_eval.poses[pi].pose;
         const float w = g_eval.poses[pi].weight;
-        if (!pose || w <= 1e-4f) continue;
+        if (pose.deltas.empty() || w <= 1e-4f) continue;
 
-        for (const auto& d : pose->deltas) {
+        for (const auto& d : pose.deltas) {
             const int b = d.bone_id;
             if (b < 0 || b >= facefx::FB_Count) continue;
             if (!g_eval.two_eyes && facefx::is_right_eye_socket_bone(b)) continue;
@@ -937,8 +984,51 @@ bool compute_eyes_look_at_camera(void* mesh_comp, const float cam_loc[3], float&
 // Build EvalFaceState from FaceParams + loaded FaceFX libraries
 // ============================================================================
 
-const facefx::PoseData* find_pose_demo_first(const char* name)
+bool is_bone_nonzero(const FaceBoneEdit& b)
 {
+    return fabsf(b.pos[0]) > 1e-5f || fabsf(b.pos[1]) > 1e-5f || fabsf(b.pos[2]) > 1e-5f ||
+           fabsf(b.rot_deg[0]) > 1e-3f || fabsf(b.rot_deg[1]) > 1e-3f || fabsf(b.rot_deg[2]) > 1e-3f;
+}
+
+void pose_data_to_edits(const facefx::PoseData* pd, FaceBoneEdit out_bones[facefx::FB_Count])
+{
+    for (int i = 0; i < facefx::FB_Count; i++) out_bones[i] = FaceBoneEdit{};
+    if (!pd) return;
+    for (const auto& d : pd->deltas) {
+        if (d.bone_id >= facefx::FB_Count) continue;
+        auto& b = out_bones[d.bone_id];
+        memcpy(b.pos, d.dp_fx, sizeof(b.pos));
+        facefx::quat_wxyz_to_euler_deg(d.dq_parent_fx, b.rot_deg);
+        b.has_delta = is_bone_nonzero(b);
+    }
+}
+
+facefx::PoseData edits_to_pose_data(const char* name, const FaceBoneEdit bones[facefx::FB_Count])
+{
+    facefx::PoseData pd{};
+    pd.name = name ? name : "";
+    for (int i = 0; i < facefx::FB_Count; i++) {
+        if (!is_bone_nonzero(bones[i])) continue;
+        facefx::BonePoseDelta d{};
+        d.bone_id = static_cast<uint8_t>(i);
+        memcpy(d.dp_fx, bones[i].pos, sizeof(d.dp_fx));
+        facefx::euler_deg_to_quat_wxyz(bones[i].rot_deg, d.dq_parent_fx);
+        pd.deltas.push_back(d);
+    }
+    return pd;
+}
+
+const facefx::PoseData* find_stock_pose(const char* name, bool native_first)
+{
+    if (native_first) {
+        if (g_rig.native_lib) {
+            if (const auto* p = g_rig.native_lib->find_pose(name)) return p;
+        }
+        if (g_rig.demo_lib) {
+            if (const auto* p = g_rig.demo_lib->find_pose(name)) return p;
+        }
+        return nullptr;
+    }
     if (g_rig.demo_lib) {
         if (const auto* p = g_rig.demo_lib->find_pose(name)) return p;
     }
@@ -948,15 +1038,53 @@ const facefx::PoseData* find_pose_demo_first(const char* name)
     return nullptr;
 }
 
-const facefx::PoseData* find_pose_native_first(const char* name)
+bool is_native_preferred_pose(const char* name)
 {
-    if (g_rig.native_lib) {
-        if (const auto* p = g_rig.native_lib->find_pose(name)) return p;
+    return name && (_stricmp(name, "Blink_Left") == 0 || _stricmp(name, "Blink_Right") == 0);
+}
+
+// Caller must hold g_mu
+void load_editor_pose_locked(const char* pose_name)
+{
+    const char* ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+    g_editor.char_key = ckey;
+    g_editor.pose_name = pose_name ? pose_name : "";
+    g_editor.is_modified = false;
+
+    const facefx::PoseData* stock = find_stock_pose(g_editor.pose_name.c_str(), is_native_preferred_pose(pose_name));
+    pose_data_to_edits(stock, g_editor.stock_bones);
+
+    auto it = g_overrides.find({ g_editor.char_key, g_editor.pose_name });
+    if (it != g_overrides.end()) {
+        pose_data_to_edits(&it->second, g_editor.bones);
+    } else {
+        memcpy(g_editor.bones, g_editor.stock_bones, sizeof(g_editor.bones));
     }
-    if (g_rig.demo_lib) {
-        if (const auto* p = g_rig.demo_lib->find_pose(name)) return p;
+}
+
+// Resolve pose with priority: 1) live editor draft, 2) saved per-character override, 3) stock FaceFX.
+// Caller must hold g_mu.
+bool resolve_pose_locked(const char* name, bool native_first, facefx::PoseData& out_pose)
+{
+    if (!name || !name[0]) return false;
+    const char* ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+
+    if (g_editor.open && g_editor.char_key == ckey && _stricmp(g_editor.pose_name.c_str(), name) == 0) {
+        out_pose = edits_to_pose_data(name, g_editor.bones);
+        return true;
     }
-    return nullptr;
+
+    auto it = g_overrides.find({ ckey, name });
+    if (it != g_overrides.end()) {
+        out_pose = it->second;
+        return true;
+    }
+
+    if (const facefx::PoseData* stock = find_stock_pose(name, native_first)) {
+        out_pose = *stock;
+        return true;
+    }
+    return false;
 }
 
 EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look_yaw, float look_pitch)
@@ -965,48 +1093,63 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
     e.two_eyes = g_rig.two_eyes;
     e.eyes_close = clampf(p.eyes_close, 0.0f, 1.0f);
 
-    auto add_pose = [&](const facefx::PoseData* pose, float weight) {
-        if (!pose || weight <= 1e-4f || e.pose_count >= kMaxActivePoses) return;
-        e.poses[e.pose_count++] = { pose, weight };
+    std::lock_guard<std::mutex> lk(g_mu);
+
+    auto add_pose_name = [&](const char* name, float weight, bool native_first = false) {
+        if (!name || weight <= 1e-4f || e.pose_count >= kMaxActivePoses) return;
+        facefx::PoseData pd{};
+        if (resolve_pose_locked(name, native_first, pd)) {
+            e.poses[e.pose_count].pose = std::move(pd);
+            e.poses[e.pose_count].weight = weight;
+            e.pose_count++;
+        }
     };
+
+    // When the Expression Editor is open with Solo Preview enabled, preview ONLY the pose being edited.
+    if (g_editor.open && g_editor.solo_preview && !g_editor.pose_name.empty()) {
+        e.eyes_close = 0.0f;
+        add_pose_name(g_editor.pose_name.c_str(), 1.0f, is_native_preferred_pose(g_editor.pose_name.c_str()));
+        e.active = true;
+        return e;
+    }
 
     const float expr_w = clampf(p.expression_intensity, 0.0f, 1.5f);
     switch (p.expression) {
         case FaceExpression::None:        break;
         case FaceExpression::NeutralOpen: break;
-        case FaceExpression::Idle:        add_pose(find_pose_demo_first("Idle_1"), expr_w); break;
-        case FaceExpression::Smile1:      add_pose(find_pose_demo_first("Smile_All1"), expr_w); break;
-        case FaceExpression::Smile2:      add_pose(find_pose_demo_first("Smile_All2"), expr_w); break;
-        case FaceExpression::Laugh:       add_pose(find_pose_demo_first("Laugh_All1"), expr_w); break;
-        case FaceExpression::Sad:         add_pose(find_pose_demo_first("Sad_All1"), expr_w); break;
-        case FaceExpression::Shout:       add_pose(find_pose_demo_first("Shout_All1"), expr_w); break;
+        case FaceExpression::Idle:        add_pose_name("Idle_1", expr_w); break;
+        case FaceExpression::Smile1:      add_pose_name("Smile_All1", expr_w); break;
+        case FaceExpression::Smile2:      add_pose_name("Smile_All2", expr_w); break;
+        case FaceExpression::Laugh:       add_pose_name("Laugh_All1", expr_w); break;
+        case FaceExpression::Sad:         add_pose_name("Sad_All1", expr_w); break;
+        case FaceExpression::Shout:       add_pose_name("Shout_All1", expr_w); break;
         case FaceExpression::Angry:
-            add_pose(find_pose_demo_first("Eye_Angry"), expr_w);
-            add_pose(find_pose_demo_first("Mouth_Clench"), expr_w);
+            add_pose_name("Eye_Angry", expr_w);
+            add_pose_name("Mouth_Clench", expr_w);
             break;
         case FaceExpression::Furious:
-            add_pose(find_pose_demo_first("Eye_Angry"), expr_w);
-            add_pose(find_pose_demo_first("Mouth_Shout"), expr_w);
+            add_pose_name("Eye_Angry", expr_w);
+            add_pose_name("Mouth_Shout", expr_w);
             break;
         case FaceExpression::Disgusted:
-            add_pose(find_pose_demo_first("Eye_Disgust"), expr_w);
-            add_pose(find_pose_demo_first("Mouth_Disgust"), expr_w);
+            add_pose_name("Eye_Disgust", expr_w);
+            add_pose_name("Mouth_Disgust", expr_w);
             break;
         case FaceExpression::Surprised:
-            add_pose(find_pose_demo_first("Eye_Surprise"), expr_w);
-            add_pose(find_pose_demo_first("open"), expr_w);
+            add_pose_name("Eye_Surprise", expr_w);
+            add_pose_name("open", expr_w);
             break;
         case FaceExpression::Happy:
-            add_pose(find_pose_demo_first("Eye_Happy"), expr_w);
-            add_pose(find_pose_demo_first("Mouth_Smile1"), expr_w);
+            add_pose_name("Eye_Happy", expr_w);
+            add_pose_name("Mouth_Smile1", expr_w);
             break;
         case FaceExpression::Smirk:
-            add_pose(find_pose_demo_first("Eye_Happy"), expr_w);
-            add_pose(find_pose_demo_first("Mouth_Smile3"), expr_w);
+            add_pose_name("Eye_Happy", expr_w);
+            add_pose_name("Mouth_Smile3", expr_w);
             break;
         case FaceExpression::Joyful:
-            add_pose(find_pose_demo_first("Eye_Happy"), expr_w);
-            add_pose(find_pose_demo_first("Mouth_Laugh2"), expr_w);
+            add_pose_name("Eye_Happy", expr_w);
+            add_pose_name("Mouth_Laugh2", expr_w);
             break;
         default: break;
     }
@@ -1014,37 +1157,37 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
     // Mix & Match Eye override
     const float eye_w = clampf(p.eye_intensity, 0.0f, 1.5f);
     switch (p.eye_preset) {
-        case FaceEyePreset::Happy:    add_pose(find_pose_demo_first("Eye_Happy"), eye_w); break;
-        case FaceEyePreset::Angry:    add_pose(find_pose_demo_first("Eye_Angry"), eye_w); break;
-        case FaceEyePreset::Sad:      add_pose(find_pose_demo_first("Eye_Sad"), eye_w); break;
-        case FaceEyePreset::Surprise: add_pose(find_pose_demo_first("Eye_Surprise"), eye_w); break;
-        case FaceEyePreset::Disgust:  add_pose(find_pose_demo_first("Eye_Disgust"), eye_w); break;
+        case FaceEyePreset::Happy:    add_pose_name("Eye_Happy", eye_w); break;
+        case FaceEyePreset::Angry:    add_pose_name("Eye_Angry", eye_w); break;
+        case FaceEyePreset::Sad:      add_pose_name("Eye_Sad", eye_w); break;
+        case FaceEyePreset::Surprise: add_pose_name("Eye_Surprise", eye_w); break;
+        case FaceEyePreset::Disgust:  add_pose_name("Eye_Disgust", eye_w); break;
         default: break;
     }
 
     // Mix & Match Mouth override
     const float mouth_w = clampf(p.mouth_intensity, 0.0f, 1.5f);
     switch (p.mouth_preset) {
-        case FaceMouthPreset::Smile1:  add_pose(find_pose_demo_first("Mouth_Smile1"), mouth_w); break;
-        case FaceMouthPreset::Smile2:  add_pose(find_pose_demo_first("Mouth_Smile2"), mouth_w); break;
-        case FaceMouthPreset::Smile3:  add_pose(find_pose_demo_first("Mouth_Smile3"), mouth_w); break;
-        case FaceMouthPreset::Laugh1:  add_pose(find_pose_demo_first("Mouth_Laugh1"), mouth_w); break;
-        case FaceMouthPreset::Laugh2:  add_pose(find_pose_demo_first("Mouth_Laugh2"), mouth_w); break;
-        case FaceMouthPreset::Shout:   add_pose(find_pose_demo_first("Mouth_Shout"), mouth_w); break;
-        case FaceMouthPreset::Clench:  add_pose(find_pose_demo_first("Mouth_Clench"), mouth_w); break;
-        case FaceMouthPreset::Disgust: add_pose(find_pose_demo_first("Mouth_Disgust"), mouth_w); break;
+        case FaceMouthPreset::Smile1:  add_pose_name("Mouth_Smile1", mouth_w); break;
+        case FaceMouthPreset::Smile2:  add_pose_name("Mouth_Smile2", mouth_w); break;
+        case FaceMouthPreset::Smile3:  add_pose_name("Mouth_Smile3", mouth_w); break;
+        case FaceMouthPreset::Laugh1:  add_pose_name("Mouth_Laugh1", mouth_w); break;
+        case FaceMouthPreset::Laugh2:  add_pose_name("Mouth_Laugh2", mouth_w); break;
+        case FaceMouthPreset::Shout:   add_pose_name("Mouth_Shout", mouth_w); break;
+        case FaceMouthPreset::Clench:  add_pose_name("Mouth_Clench", mouth_w); break;
+        case FaceMouthPreset::Disgust: add_pose_name("Mouth_Disgust", mouth_w); break;
         default: break;
     }
 
     // Native per-character Blink_Left / Blink_Right
     const float bl = clampf(p.blink_left, 0.0f, 1.0f);
     if (bl > 1e-4f) {
-        add_pose(find_pose_native_first("Blink_Left"), bl);
+        add_pose_name("Blink_Left", bl, true);
     }
     if (g_rig.two_eyes) {
         const float br = clampf(p.blink_right, 0.0f, 1.0f);
         if (br > 1e-4f) {
-            add_pose(find_pose_native_first("Blink_Right"), br);
+            add_pose_name("Blink_Right", br, true);
         }
     }
 
@@ -1052,14 +1195,14 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
     const float total_yaw = (look_active ? look_yaw : 0.0f) + clampf(p.gaze_x, -1.0f, 1.0f) * 24.0f;
     const float total_pitch = (look_active ? look_pitch : 0.0f) + clampf(p.gaze_y, -1.0f, 1.0f) * 20.0f;
     if (total_yaw > 0.1f) {
-        add_pose(find_pose_demo_first("Eye_Right_Left_Left"), clampf(total_yaw / 24.0f, 0.0f, 1.25f));
+        add_pose_name("Eye_Right_Left_Left", clampf(total_yaw / 24.0f, 0.0f, 1.25f));
     } else if (total_yaw < -0.1f) {
-        add_pose(find_pose_demo_first("Eye_Right_Left_Right"), clampf(-total_yaw / 24.0f, 0.0f, 1.25f));
+        add_pose_name("Eye_Right_Left_Right", clampf(-total_yaw / 24.0f, 0.0f, 1.25f));
     }
     if (total_pitch > 0.1f) {
-        add_pose(find_pose_demo_first("Eye_Up_Down_Up"), clampf(total_pitch / 12.9f, 0.0f, 1.25f));
+        add_pose_name("Eye_Up_Down_Up", clampf(total_pitch / 12.9f, 0.0f, 1.25f));
     } else if (total_pitch < -0.1f) {
-        add_pose(find_pose_demo_first("Eye_Up_Down_Down"), clampf(-total_pitch / 25.0f, 0.0f, 1.25f));
+        add_pose_name("Eye_Up_Down_Down", clampf(-total_pitch / 25.0f, 0.0f, 1.25f));
     }
 
     e.active = (p.expression != FaceExpression::None) || (e.pose_count > 0) || (e.eyes_close > 1e-4f) || look_active;
@@ -1138,6 +1281,7 @@ void face_remove_hooks()
 
 void face_on_photomode_exit()
 {
+    face_editor_close();
     face_reset_all();
     g_req_exit_flush.store(true, std::memory_order_release);
 }
@@ -1173,11 +1317,16 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
     if (mesh_comp != g_rig.mesh_comp || skel_mesh != g_rig.skel_mesh || anim_tree != g_rig.anim_tree) {
         if (mesh_comp && skel_mesh && anim_tree) {
             safe_scan_rig(cur_pawn, mesh_comp, skel_mesh, anim_tree);
-            // If switching to a 1-eyed character, clear right-eye blink param
-            if (!g_rig.two_eyes) {
+            // If switching to a 1-eyed character, clear right-eye blink param; reload editor pose for new char
+            {
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (g_params.blink_right != 0.0f) {
+                if (!g_rig.two_eyes && g_params.blink_right != 0.0f) {
                     g_params.blink_right = 0.0f;
+                    g_params_gen.fetch_add(1, std::memory_order_release);
+                }
+                if (g_editor.open && !g_editor.pose_name.empty()) {
+                    const std::string cur_pose = g_editor.pose_name;
+                    load_editor_pose_locked(cur_pose.c_str());
                     g_params_gen.fetch_add(1, std::memory_order_release);
                 }
             }
@@ -1273,6 +1422,234 @@ FaceUiStatus face_get_status()
 {
     std::lock_guard<std::mutex> lk(ue3::g_mu);
     return ue3::g_status;
+}
+
+void face_init(const wchar_t* exe_dir, bool editor_enabled)
+{
+    ue3::g_editor_enabled.store(editor_enabled, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_overrides_path = std::wstring(exe_dir && exe_dir[0] ? exe_dir : L".") + L"\\dod3_face_overrides.ini";
+    std::string err;
+    if (facefx::load_overrides_ini(ue3::g_overrides_path.c_str(), ue3::g_overrides, &err)) {
+        log_printf("[ue3/face] Loaded %zu pose override(s) from dod3_face_overrides.ini (editor=%d)",
+                   ue3::g_overrides.size(), editor_enabled ? 1 : 0);
+    } else if (editor_enabled) {
+        log_printf("[ue3/face] Face Expression Editor enabled (no dod3_face_overrides.ini yet)");
+    }
+}
+
+bool face_is_editor_enabled()
+{
+    return ue3::g_editor_enabled.load(std::memory_order_acquire);
+}
+
+int face_editor_pose_count() { return ue3::kEditablePoseCount; }
+
+const char* face_editor_pose_name(int index)
+{
+    if (index < 0 || index >= ue3::kEditablePoseCount) return "";
+    return ue3::kEditablePoses[index];
+}
+
+void face_editor_open_pose(const char* pose_name, bool solo_preview)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_editor.open = true;
+    ue3::g_editor.solo_preview = solo_preview;
+    ue3::load_editor_pose_locked(pose_name && pose_name[0] ? pose_name : ue3::kEditablePoses[0]);
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_editor_close()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (!ue3::g_editor.open) return;
+    ue3::g_editor.open = false;
+    ue3::g_editor.is_modified = false;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_editor_set_solo(bool solo_preview)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_editor.solo_preview == solo_preview) return;
+    ue3::g_editor.solo_preview = solo_preview;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+bool face_editor_get_snapshot(FaceEditorSnapshot& out)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    out = FaceEditorSnapshot{};
+    if (!ue3::g_editor.open || ue3::g_rig.unsupported_pawn || ue3::g_rig.mesh_comp == nullptr) return false;
+
+    const auto& cdesc = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)];
+    out.active = true;
+    out.solo_preview = ue3::g_editor.solo_preview;
+    out.is_modified = ue3::g_editor.is_modified;
+    out.two_eyes = ue3::g_rig.two_eyes;
+    out.has_saved_override = ue3::g_overrides.count({ ue3::g_editor.char_key, ue3::g_editor.pose_name }) > 0;
+    snprintf(out.char_key, sizeof(out.char_key), "%s", ue3::g_editor.char_key.c_str());
+    snprintf(out.char_name, sizeof(out.char_name), "%s", cdesc.display_name);
+    snprintf(out.pose_name, sizeof(out.pose_name), "%s", ue3::g_editor.pose_name.c_str());
+    memcpy(out.bones, ue3::g_editor.bones, sizeof(out.bones));
+    memcpy(out.stock_bones, ue3::g_editor.stock_bones, sizeof(out.stock_bones));
+    return true;
+}
+
+void face_editor_set_bone(int bone_id, const float pos[3], const float rot_deg[3], bool mirror_lr)
+{
+    if (bone_id < 0 || bone_id >= facefx::FB_Count || !pos || !rot_deg) return;
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (!ue3::g_editor.open) return;
+
+    auto& b = ue3::g_editor.bones[bone_id];
+    memcpy(b.pos, pos, sizeof(b.pos));
+    memcpy(b.rot_deg, rot_deg, sizeof(b.rot_deg));
+    b.has_delta = ue3::is_bone_nonzero(b);
+
+    if (mirror_lr) {
+        const int mir = facefx::facial_bone_mirror(bone_id);
+        if (mir >= 0 && (ue3::g_rig.two_eyes || !facefx::is_right_eye_socket_bone(mir))) {
+            auto& mb = ue3::g_editor.bones[mir];
+            mb.pos[0] = -pos[0];
+            mb.pos[1] = pos[1];
+            mb.pos[2] = pos[2];
+            mb.rot_deg[0] = rot_deg[0];
+            mb.rot_deg[1] = -rot_deg[1];
+            mb.rot_deg[2] = -rot_deg[2];
+            mb.has_delta = ue3::is_bone_nonzero(mb);
+        }
+    }
+
+    ue3::g_editor.is_modified = true;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_editor_reset_bone(int bone_id, bool to_stock, bool mirror_lr)
+{
+    if (bone_id < 0 || bone_id >= facefx::FB_Count) return;
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (!ue3::g_editor.open) return;
+
+    auto apply_one = [&](int id) {
+        if (to_stock) {
+            ue3::g_editor.bones[id] = ue3::g_editor.stock_bones[id];
+        } else {
+            ue3::g_editor.bones[id] = FaceBoneEdit{};
+        }
+    };
+    apply_one(bone_id);
+    if (mirror_lr) {
+        const int mir = facefx::facial_bone_mirror(bone_id);
+        if (mir >= 0 && (ue3::g_rig.two_eyes || !facefx::is_right_eye_socket_bone(mir))) {
+            apply_one(mir);
+        }
+    }
+
+    ue3::g_editor.is_modified = true;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_editor_apply_region(int region_or_all, float pos_scale, float rot_scale, const float nudge[3])
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (!ue3::g_editor.open) return;
+
+    const float nx = nudge ? nudge[0] : 0.0f;
+    const float ny = nudge ? nudge[1] : 0.0f;
+    const float nz = nudge ? nudge[2] : 0.0f;
+
+    for (int i = 0; i < facefx::FB_Count; i++) {
+        if (!ue3::g_rig.two_eyes && facefx::is_right_eye_socket_bone(i)) continue;
+        if (region_or_all >= 0 && facefx::facial_bone_region(i) != region_or_all) continue;
+
+        auto& b = ue3::g_editor.bones[i];
+        if (!b.has_delta && fabsf(nx) < 1e-5f && fabsf(ny) < 1e-5f && fabsf(nz) < 1e-5f) continue;
+
+        // Symmetric X nudge: positive nx pushes outer sides outward (L:+nx, R:-nx)
+        float sx = nx;
+        const char* bn = facefx::facial_bone_name(i);
+        if (bn[0] == 'R' && bn[1] == '_') sx = -nx;
+        else if (bn[0] != 'L' || bn[1] != '_') sx = 0.0f;
+
+        b.pos[0] = b.pos[0] * pos_scale + sx;
+        b.pos[1] = b.pos[1] * pos_scale + ny;
+        b.pos[2] = b.pos[2] * pos_scale + nz;
+        b.rot_deg[0] *= rot_scale;
+        b.rot_deg[1] *= rot_scale;
+        b.rot_deg[2] *= rot_scale;
+        b.has_delta = ue3::is_bone_nonzero(b);
+    }
+
+    ue3::g_editor.is_modified = true;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+bool face_editor_save_overrides(char* out_msg, size_t out_msg_sz)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (!ue3::g_editor.open || ue3::g_editor.char_key.empty() || ue3::g_editor.pose_name.empty()) {
+        if (out_msg && out_msg_sz) snprintf(out_msg, out_msg_sz, "No active pose to save");
+        return false;
+    }
+
+    ue3::g_overrides[{ ue3::g_editor.char_key, ue3::g_editor.pose_name }] =
+        ue3::edits_to_pose_data(ue3::g_editor.pose_name.c_str(), ue3::g_editor.bones);
+
+    std::string err;
+    if (!facefx::save_overrides_ini(ue3::g_overrides_path.c_str(), ue3::g_overrides, &err)) {
+        if (out_msg && out_msg_sz) snprintf(out_msg, out_msg_sz, "Save failed: %s", err.c_str());
+        return false;
+    }
+
+    ue3::g_editor.is_modified = false;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    log_printf("[ue3/face] Saved override [%s:%s] (%zu total overrides)", ue3::g_editor.char_key.c_str(),
+               ue3::g_editor.pose_name.c_str(), ue3::g_overrides.size());
+    if (out_msg && out_msg_sz) {
+        snprintf(out_msg, out_msg_sz, "Saved [%s:%s] (%zu total)", ue3::g_editor.char_key.c_str(),
+                 ue3::g_editor.pose_name.c_str(), ue3::g_overrides.size());
+    }
+    return true;
+}
+
+bool face_editor_reload_overrides(char* out_msg, size_t out_msg_sz)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    std::string err;
+    const bool ok = facefx::load_overrides_ini(ue3::g_overrides_path.c_str(), ue3::g_overrides, &err);
+    if (ue3::g_editor.open && !ue3::g_editor.pose_name.empty()) {
+        const std::string cur = ue3::g_editor.pose_name;
+        ue3::load_editor_pose_locked(cur.c_str());
+    }
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    if (out_msg && out_msg_sz) {
+        if (ok) snprintf(out_msg, out_msg_sz, "Reloaded %zu override(s)", ue3::g_overrides.size());
+        else snprintf(out_msg, out_msg_sz, "Reload: %s", err.c_str());
+    }
+    return ok;
+}
+
+bool face_editor_revert_pose(char* out_msg, size_t out_msg_sz)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (!ue3::g_editor.open || ue3::g_editor.char_key.empty() || ue3::g_editor.pose_name.empty()) return false;
+
+    const bool had = ue3::g_overrides.erase({ ue3::g_editor.char_key, ue3::g_editor.pose_name }) > 0;
+    memcpy(ue3::g_editor.bones, ue3::g_editor.stock_bones, sizeof(ue3::g_editor.bones));
+    ue3::g_editor.is_modified = false;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+
+    if (had) {
+        std::string err;
+        facefx::save_overrides_ini(ue3::g_overrides_path.c_str(), ue3::g_overrides, &err);
+    }
+    if (out_msg && out_msg_sz) {
+        snprintf(out_msg, out_msg_sz, "Reverted [%s:%s] to stock", ue3::g_editor.char_key.c_str(),
+                 ue3::g_editor.pose_name.c_str());
+    }
+    return true;
 }
 
 }  // namespace dod3

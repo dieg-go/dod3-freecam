@@ -4,9 +4,11 @@
 #include "log.h"
 #include "overlay.h"
 #include "ue3/face.h"
+#include "ue3/facefx_loader.h"
 #include <windows.h>
 #include <xinput.h>
 #include <imgui.h>
+#include <string.h>
 #include <atomic>
 
 namespace dod3 {
@@ -18,6 +20,38 @@ bool g_toggle_held = false;
 bool g_panel_held = false;
 bool g_pad_combo_held = false;
 
+// Expression Editor UI state (render thread only, gated by DOD3_FACE_EDITOR=1)
+bool g_editor_open = false;
+bool g_editor_solo = true;
+bool g_editor_mirror = true;
+bool g_editor_active_only = true;
+int g_editor_selected_bone = facefx::FB_L_BROW1;
+int g_editor_region = -1;  // -1 = All Facial, 0..FBR_Count-1 = specific region
+float g_editor_pos_scale = 1.0f;
+float g_editor_rot_scale = 1.0f;
+float g_editor_nudge[3] = {};
+char g_editor_status_msg[128] = {};
+
+const char* default_pose_for_params(const FaceParams& p)
+{
+    switch (p.expression) {
+        case FaceExpression::Idle:      return "Idle_1";
+        case FaceExpression::Smile1:    return "Smile_All1";
+        case FaceExpression::Smile2:    return "Smile_All2";
+        case FaceExpression::Laugh:     return "Laugh_All1";
+        case FaceExpression::Sad:       return "Sad_All1";
+        case FaceExpression::Shout:     return "Shout_All1";
+        case FaceExpression::Angry:     return "Eye_Angry";
+        case FaceExpression::Furious:   return "Eye_Angry";
+        case FaceExpression::Disgusted: return "Eye_Disgust";
+        case FaceExpression::Surprised: return "Eye_Surprise";
+        case FaceExpression::Happy:     return "Eye_Happy";
+        case FaceExpression::Smirk:     return "Mouth_Smile3";
+        case FaceExpression::Joyful:    return "Mouth_Laugh2";
+        default:                        return "Smile_All1";
+    }
+}
+
 void set_photomode_active(bool on)
 {
     const bool prev = g_photomode_active.exchange(on, std::memory_order_acq_rel);
@@ -28,6 +62,7 @@ void set_photomode_active(bool on)
         overlay_set_visible(true);
         log_printf("[photomode] ON");
     } else {
+        g_editor_open = false;
         overlay_set_visible(false);
         freecam_ui_set_active(false);
         log_printf("[photomode] OFF");
@@ -252,6 +287,203 @@ void draw_face_tab()
     if (changed) {
         face_set_params(p);
     }
+
+    if (face_is_editor_enabled()) {
+        ImGui::Separator();
+        if (!g_editor_open) {
+            if (ImGui::Button("Open Expression Editor")) {
+                g_editor_open = true;
+                g_editor_status_msg[0] = '\0';
+                face_editor_open_pose(default_pose_for_params(p), g_editor_solo);
+            }
+        } else {
+            if (ImGui::Button("Close Expression Editor")) {
+                g_editor_open = false;
+                face_editor_close();
+            }
+        }
+    }
+}
+
+void draw_face_editor_window()
+{
+    if (!g_editor_open || !face_is_editor_enabled()) return;
+
+    ImGui::SetNextWindowPos(ImVec2(430.0f, 24.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(430.0f, 640.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(380.0f, 360.0f), ImVec2(640.0f, 920.0f));
+
+    bool open = true;
+    if (ImGui::Begin("Face Expression Editor", &open)) {
+        FaceEditorSnapshot snap{};
+        if (!face_editor_get_snapshot(snap)) {
+            ImGui::TextDisabled("Waiting for supported playable character rig...");
+            ImGui::End();
+            if (!open) {
+                g_editor_open = false;
+                face_editor_close();
+            }
+            return;
+        }
+
+        // Character & override state header
+        const char* badge = snap.is_modified ? "Modified (Unsaved)"
+                                             : (snap.has_saved_override ? "Saved Override" : "Stock FaceFX");
+        ImGui::Text("%s (%s)", snap.char_name, snap.char_key);
+        ImGui::SameLine();
+        ImGui::TextDisabled("[%s]", badge);
+
+        // Pose selector dropdown
+        if (ImGui::BeginCombo("Pose", snap.pose_name)) {
+            const int cnt = face_editor_pose_count();
+            for (int i = 0; i < cnt; i++) {
+                const char* pn = face_editor_pose_name(i);
+                if (!snap.two_eyes && _stricmp(pn, "Blink_Right") == 0) continue;
+                const bool sel = (_stricmp(pn, snap.pose_name) == 0);
+                if (ImGui::Selectable(pn, sel)) {
+                    g_editor_status_msg[0] = '\0';
+                    face_editor_open_pose(pn, g_editor_solo);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+
+        if (ImGui::Checkbox("Solo Preview Pose", &g_editor_solo)) {
+            face_editor_set_solo(g_editor_solo);
+        }
+
+        // Save / Reload / Revert action bar
+        if (ImGui::Button("Save to INI")) {
+            face_editor_save_overrides(g_editor_status_msg, sizeof(g_editor_status_msg));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reload INI")) {
+            face_editor_reload_overrides(g_editor_status_msg, sizeof(g_editor_status_msg));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Revert Pose")) {
+            face_editor_revert_pose(g_editor_status_msg, sizeof(g_editor_status_msg));
+        }
+        if (g_editor_status_msg[0]) {
+            ImGui::TextDisabled("%s", g_editor_status_msg);
+        }
+
+        ImGui::Separator();
+
+        // Tier 1: Region Quick-Scale (fast pass)
+        if (ImGui::CollapsingHeader("Region Quick-Scale", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* cur_reg_lbl = (g_editor_region < 0) ? "All Facial" : facefx::facial_region_name(g_editor_region);
+            if (ImGui::BeginCombo("Region", cur_reg_lbl)) {
+                if (ImGui::Selectable("All Facial", g_editor_region < 0)) g_editor_region = -1;
+                for (int r = 0; r < facefx::FBR_Count; r++) {
+                    if (ImGui::Selectable(facefx::facial_region_name(r), g_editor_region == r)) g_editor_region = r;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SliderFloat("Pos Scale", &g_editor_pos_scale, 0.0f, 2.0f, "%.2fx");
+            ImGui::SliderFloat("Rot Scale", &g_editor_rot_scale, 0.0f, 2.0f, "%.2fx");
+            ImGui::DragFloat3("Nudge (Out/Up/Fwd)", g_editor_nudge, 0.01f, -1.5f, 1.5f, "%.3f");
+            if (ImGui::Button("Apply Region Tweak")) {
+                face_editor_apply_region(g_editor_region, g_editor_pos_scale, g_editor_rot_scale, g_editor_nudge);
+                g_editor_pos_scale = 1.0f;
+                g_editor_rot_scale = 1.0f;
+                g_editor_nudge[0] = g_editor_nudge[1] = g_editor_nudge[2] = 0.0f;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Controls")) {
+                g_editor_pos_scale = 1.0f;
+                g_editor_rot_scale = 1.0f;
+                g_editor_nudge[0] = g_editor_nudge[1] = g_editor_nudge[2] = 0.0f;
+            }
+        }
+
+        ImGui::Separator();
+
+        // Tier 2: Per-Bone Precision Editor
+        ImGui::TextUnformatted("Per-Bone Tweaks");
+        ImGui::Checkbox("Mirror L <-> R", &g_editor_mirror);
+        ImGui::SameLine();
+        ImGui::Checkbox("Active Bones Only", &g_editor_active_only);
+
+        // Clamp selected bone if hidden by 1-eye mode
+        if (!snap.two_eyes && facefx::is_right_eye_socket_bone(g_editor_selected_bone)) {
+            g_editor_selected_bone = facefx::FB_L_BROW1;
+        }
+
+        if (ImGui::BeginChild("BoneList", ImVec2(0.0f, 170.0f), true)) {
+            for (int r = 0; r < facefx::FBR_Count; r++) {
+                bool any_in_region = false;
+                for (int b = 0; b < facefx::FB_Count; b++) {
+                    if (facefx::facial_bone_region(b) != r) continue;
+                    if (!snap.two_eyes && facefx::is_right_eye_socket_bone(b)) continue;
+                    if (g_editor_active_only && !snap.bones[b].has_delta && !snap.stock_bones[b].has_delta) continue;
+                    any_in_region = true;
+                    break;
+                }
+                if (!any_in_region) continue;
+
+                ImGui::TextDisabled("-- %s --", facefx::facial_region_name(r));
+                for (int b = 0; b < facefx::FB_Count; b++) {
+                    if (facefx::facial_bone_region(b) != r) continue;
+                    if (!snap.two_eyes && facefx::is_right_eye_socket_bone(b)) continue;
+                    if (g_editor_active_only && !snap.bones[b].has_delta && !snap.stock_bones[b].has_delta) continue;
+
+                    char lbl[64];
+                    snprintf(lbl, sizeof(lbl), "%s%s", facefx::facial_bone_name(b),
+                             snap.bones[b].has_delta ? " *" : "");
+                    if (ImGui::Selectable(lbl, g_editor_selected_bone == b)) {
+                        g_editor_selected_bone = b;
+                    }
+                }
+            }
+        }
+        ImGui::EndChild();
+
+        // Selected bone sliders
+        if (g_editor_selected_bone >= 0 && g_editor_selected_bone < facefx::FB_Count) {
+            const int bid = g_editor_selected_bone;
+            const int mir = facefx::facial_bone_mirror(bid);
+            const bool will_mirror = g_editor_mirror && mir >= 0 &&
+                                     (snap.two_eyes || !facefx::is_right_eye_socket_bone(mir));
+            if (will_mirror) {
+                ImGui::Text("Bone: %s", facefx::facial_bone_name(bid));
+                ImGui::SameLine();
+                ImGui::TextDisabled("(mirrors -> %s)", facefx::facial_bone_name(mir));
+            } else {
+                ImGui::Text("Bone: %s", facefx::facial_bone_name(bid));
+            }
+
+            float pos[3] = { snap.bones[bid].pos[0], snap.bones[bid].pos[1], snap.bones[bid].pos[2] };
+            float rot[3] = { snap.bones[bid].rot_deg[0], snap.bones[bid].rot_deg[1], snap.bones[bid].rot_deg[2] };
+            bool b_changed = false;
+
+            if (ImGui::SliderFloat("Pos X (L/R)", &pos[0], -2.5f, 2.5f, "%.3f")) b_changed = true;
+            if (ImGui::SliderFloat("Pos Y (Up/Dn)", &pos[1], -2.5f, 2.5f, "%.3f")) b_changed = true;
+            if (ImGui::SliderFloat("Pos Z (Fwd/Bk)", &pos[2], -2.5f, 2.5f, "%.3f")) b_changed = true;
+            if (ImGui::SliderFloat("Rot Pitch (X)", &rot[0], -90.0f, 90.0f, "%.1f deg")) b_changed = true;
+            if (ImGui::SliderFloat("Rot Yaw (Y)", &rot[1], -90.0f, 90.0f, "%.1f deg")) b_changed = true;
+            if (ImGui::SliderFloat("Rot Roll (Z)", &rot[2], -90.0f, 90.0f, "%.1f deg")) b_changed = true;
+
+            if (b_changed) {
+                face_editor_set_bone(bid, pos, rot, g_editor_mirror);
+            }
+
+            if (ImGui::Button("Zero Bone")) {
+                face_editor_reset_bone(bid, false, g_editor_mirror);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Bone to Stock")) {
+                face_editor_reset_bone(bid, true, g_editor_mirror);
+            }
+        }
+    }
+    ImGui::End();
+
+    if (!open) {
+        g_editor_open = false;
+        face_editor_close();
+    }
 }
 
 }  // namespace
@@ -325,8 +557,12 @@ void photomode_ui_draw()
     ImGui::End();
 
     if (!open) {
+        g_editor_open = false;
         set_photomode_active(false);
+        return;
     }
+
+    draw_face_editor_window();
 }
 
 }  // namespace dod3

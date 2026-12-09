@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 namespace dod3 {
@@ -86,12 +87,54 @@ const char* face_expression_name(FaceExpression expr);
 const char* face_eye_preset_name(FaceEyePreset eye);
 const char* face_mouth_preset_name(FaceMouthPreset mouth);
 
+// Initialize Face subsystem (called from DllMain init_thread with exe_dir & INI flag)
+void face_init(const wchar_t* exe_dir, bool editor_enabled);
+bool face_is_editor_enabled();
+
 // Thread-safe UI accessors (safe to call from DX11 ImGui render thread)
 FaceParams face_get_params();
 void face_set_params(const FaceParams& params);
 void face_reset_overrides();
 void face_reset_all();
 FaceUiStatus face_get_status();
+
+// In-game Expression Editor API (gated behind DOD3_FACE_EDITOR=1 in dod3_freecam.ini)
+constexpr int kFaceBoneCount = 38;
+
+struct FaceBoneEdit {
+    float pos[3] = {};       // FaceFX translation delta (X=left, Y=up, Z=fwd)
+    float rot_deg[3] = {};   // FaceFX parent-space delta Euler degrees (rx, ry, rz)
+    bool has_delta = false;  // Non-zero delta
+};
+
+struct FaceEditorSnapshot {
+    bool active = false;
+    bool solo_preview = true;
+    bool has_saved_override = false;
+    bool is_modified = false;
+    bool two_eyes = false;
+    char char_key[32] = {};
+    char char_name[32] = {};
+    char pose_name[64] = {};
+    FaceBoneEdit bones[kFaceBoneCount] = {};
+    FaceBoneEdit stock_bones[kFaceBoneCount] = {};
+};
+
+int face_editor_pose_count();
+const char* face_editor_pose_name(int index);
+
+void face_editor_open_pose(const char* pose_name, bool solo_preview);
+void face_editor_close();
+void face_editor_set_solo(bool solo_preview);
+bool face_editor_get_snapshot(FaceEditorSnapshot& out);
+
+void face_editor_set_bone(int bone_id, const float pos[3], const float rot_deg[3], bool mirror_lr);
+void face_editor_reset_bone(int bone_id, bool to_stock, bool mirror_lr);
+void face_editor_apply_region(int region_or_all, float pos_scale, float rot_scale, const float nudge[3]);
+
+bool face_editor_save_overrides(char* out_msg, size_t out_msg_sz);
+bool face_editor_reload_overrides(char* out_msg, size_t out_msg_sz);
+bool face_editor_revert_pose(char* out_msg, size_t out_msg_sz);
 
 }  // namespace dod3
 

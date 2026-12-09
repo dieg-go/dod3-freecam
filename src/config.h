@@ -31,6 +31,7 @@ struct FreeCamConfig {
     bool log_view = false;
     bool start_frozen = true;
     bool start_hide_hud = true;
+    bool face_editor = false;
 
     float speed = 600.0f;
     float sens = 1.0f;

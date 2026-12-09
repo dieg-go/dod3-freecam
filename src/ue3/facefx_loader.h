@@ -1,7 +1,9 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dod3::facefx {
@@ -77,7 +79,32 @@ bool parse_facb(const uint8_t* data, size_t size, PoseLibrary& out_lib, std::str
 bool load_facefx_from_upk(const wchar_t* pkg_path, const char* export_name,
                           PoseLibrary& out_lib, std::string* out_err = nullptr);
 
+enum FacialBoneRegion : int {
+    FBR_Brows = 0,
+    FBR_Eyelids,
+    FBR_MouthLips,
+    FBR_JawTeeth,
+    FBR_CheeksNose,
+    FBR_Eyes,
+    FBR_Count
+};
+
+// Map of (character_key, pose_name) -> overridden PoseData
+using OverrideKey = std::pair<std::string, std::string>;
+using OverrideMap = std::map<OverrideKey, PoseData>;
+
+// Load / save human-readable per-character pose overrides (dod3_face_overrides.ini).
+bool load_overrides_ini(const wchar_t* path, OverrideMap& out_overrides, std::string* out_err = nullptr);
+bool save_overrides_ini(const wchar_t* path, const OverrideMap& overrides, std::string* out_err = nullptr);
+
+// Euler (rx, ry, rz in degrees, ZYX order) <-> canonical unit quaternion (w, x, y, z) with w >= 0.
+void euler_deg_to_quat_wxyz(const float euler_deg[3], float out_q[4]);
+void quat_wxyz_to_euler_deg(const float q[4], float out_euler_deg[3]);
+
 const char* facial_bone_name(int bone_id);
+const char* facial_region_name(int region);
+int facial_bone_region(int bone_id);
+int facial_bone_mirror(int bone_id);        // returns opposite L<->R bone_id, or -1 for center bones
 int find_facial_bone_id(const char* name);  // case-insensitive, returns -1 if not a whitelisted facial bone
 bool is_right_eye_socket_bone(int bone_id); // R_ELID, R_LLID, R_LASH, R_EYE, R_LIGHT
 

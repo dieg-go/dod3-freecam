@@ -8,6 +8,7 @@
 #include "overlay.h"
 #include "photomode_ui.h"
 #include "ue3.h"
+#include "ue3/face.h"
 
 namespace {
 
@@ -38,6 +39,7 @@ DWORD WINAPI init_thread(LPVOID)
     dod3::FreeCamConfig cfg{};
     dod3::config_load(exe_dir.c_str(), cfg);
     dod3::freecam_init(cfg);
+    dod3::face_init(exe_dir.c_str(), cfg.face_editor);
 
     if (!dod3::input_init()) {
         dod3::log_printf("[main] input_init failed");

@@ -525,6 +525,232 @@ const char* facial_bone_name(int bone_id)
     return kFacialBoneNames[bone_id];
 }
 
+const char* facial_region_name(int region)
+{
+    switch (region) {
+        case FBR_Brows:      return "Brows";
+        case FBR_Eyelids:    return "Eyelids";
+        case FBR_MouthLips:  return "Mouth & Lips";
+        case FBR_JawTeeth:   return "Jaw & Teeth";
+        case FBR_CheeksNose: return "Cheeks & Nose";
+        case FBR_Eyes:       return "Eyes";
+        default:             return "Unknown";
+    }
+}
+
+int facial_bone_region(int bone_id)
+{
+    switch (bone_id) {
+        case FB_L_BROW1: case FB_L_BROW2: case FB_L_BROW3:
+        case FB_R_BROW1: case FB_R_BROW2: case FB_R_BROW3:
+            return FBR_Brows;
+        case FB_L_ELID: case FB_L_LLID: case FB_L_LASH:
+        case FB_R_ELID: case FB_R_LLID: case FB_R_LASH:
+            return FBR_Eyelids;
+        case FB_C_LLIP1: case FB_L_LLIP1: case FB_R_LLIP1:
+        case FB_C_ULIP1: case FB_L_ULIP1: case FB_R_ULIP1:
+        case FB_L_ULIP2: case FB_R_ULIP2: case FB_L_LLIP2: case FB_R_LLIP2:
+        case FB_L_MOUTH1: case FB_R_MOUTH1:
+            return FBR_MouthLips;
+        case FB_JAW: case FB_L_TEETH: case FB_U_TEETH: case FB_TANGUE:
+            return FBR_JawTeeth;
+        case FB_L_CHEEK1: case FB_R_CHEEK1: case FB_L_CHEEK2: case FB_R_CHEEK2:
+        case FB_L_NOSE: case FB_R_NOSE:
+            return FBR_CheeksNose;
+        case FB_L_EYE: case FB_R_EYE: case FB_L_LIGHT: case FB_R_LIGHT:
+            return FBR_Eyes;
+        default:
+            return FBR_MouthLips;
+    }
+}
+
+int facial_bone_mirror(int bone_id)
+{
+    switch (bone_id) {
+        case FB_L_LLIP1:  return FB_R_LLIP1;
+        case FB_R_LLIP1:  return FB_L_LLIP1;
+        case FB_L_ULIP1:  return FB_R_ULIP1;
+        case FB_R_ULIP1:  return FB_L_ULIP1;
+        case FB_L_ULIP2:  return FB_R_ULIP2;
+        case FB_R_ULIP2:  return FB_L_ULIP2;
+        case FB_L_LLIP2:  return FB_R_LLIP2;
+        case FB_R_LLIP2:  return FB_L_LLIP2;
+        case FB_L_MOUTH1: return FB_R_MOUTH1;
+        case FB_R_MOUTH1: return FB_L_MOUTH1;
+        case FB_L_CHEEK1: return FB_R_CHEEK1;
+        case FB_R_CHEEK1: return FB_L_CHEEK1;
+        case FB_L_CHEEK2: return FB_R_CHEEK2;
+        case FB_R_CHEEK2: return FB_L_CHEEK2;
+        case FB_L_NOSE:   return FB_R_NOSE;
+        case FB_R_NOSE:   return FB_L_NOSE;
+        case FB_L_BROW1:  return FB_R_BROW1;
+        case FB_R_BROW1:  return FB_L_BROW1;
+        case FB_L_BROW2:  return FB_R_BROW2;
+        case FB_R_BROW2:  return FB_L_BROW2;
+        case FB_L_BROW3:  return FB_R_BROW3;
+        case FB_R_BROW3:  return FB_L_BROW3;
+        case FB_L_ELID:   return FB_R_ELID;
+        case FB_R_ELID:   return FB_L_ELID;
+        case FB_L_LLID:   return FB_R_LLID;
+        case FB_R_LLID:   return FB_L_LLID;
+        case FB_L_LASH:   return FB_R_LASH;
+        case FB_R_LASH:   return FB_L_LASH;
+        case FB_L_EYE:    return FB_R_EYE;
+        case FB_R_EYE:    return FB_L_EYE;
+        case FB_L_LIGHT:  return FB_R_LIGHT;
+        case FB_R_LIGHT:  return FB_L_LIGHT;
+        default:          return -1;
+    }
+}
+
+void euler_deg_to_quat_wxyz(const float euler_deg[3], float out_q[4])
+{
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float hx = euler_deg[0] * kDegToRad * 0.5f;
+    const float hy = euler_deg[1] * kDegToRad * 0.5f;
+    const float hz = euler_deg[2] * kDegToRad * 0.5f;
+    const float cx = cosf(hx), sx = sinf(hx);
+    const float cy = cosf(hy), sy = sinf(hy);
+    const float cz = cosf(hz), sz = sinf(hz);
+
+    // Rz(rz) * Ry(ry) * Rx(rx) — mirrors cleanly under (rx, -ry, -rz) -> (w, x, -y, -z)
+    out_q[0] = cz * cy * cx + sz * sy * sx;
+    out_q[1] = cz * cy * sx - sz * sy * cx;
+    out_q[2] = cz * sy * cx + sz * cy * sx;
+    out_q[3] = sz * cy * cx - cz * sy * sx;
+    qnormalize_pos_w(out_q);
+}
+
+void quat_wxyz_to_euler_deg(const float q_in[4], float out_euler_deg[3])
+{
+    constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+    float q[4] = { q_in[0], q_in[1], q_in[2], q_in[3] };
+    qnormalize_pos_w(q);
+    const float w = q[0], x = q[1], y = q[2], z = q[3];
+
+    const float sinr_cosp = 2.0f * (w * x + y * z);
+    const float cosr_cosp = 1.0f - 2.0f * (x * x + y * y);
+    const float rx = atan2f(sinr_cosp, cosr_cosp);
+
+    const float sinp = 2.0f * (w * y - z * x);
+    const float ry = (fabsf(sinp) >= 1.0f) ? copysignf(3.14159265358979323846f * 0.5f, sinp) : asinf(sinp);
+
+    const float siny_cosp = 2.0f * (w * z + x * y);
+    const float cosy_cosp = 1.0f - 2.0f * (y * y + z * z);
+    const float rz = atan2f(siny_cosp, cosy_cosp);
+
+    out_euler_deg[0] = rx * kRadToDeg;
+    out_euler_deg[1] = ry * kRadToDeg;
+    out_euler_deg[2] = rz * kRadToDeg;
+}
+
+bool load_overrides_ini(const wchar_t* path, OverrideMap& out_overrides, std::string* out_err)
+{
+    out_overrides.clear();
+    if (!path || !path[0]) {
+        set_err(out_err, "Invalid overrides path");
+        return false;
+    }
+
+    FILE* fp = _wfopen(path, L"r");
+    if (!fp) {
+        set_err(out_err, "Overrides file not found");
+        return false;
+    }
+
+    auto trim = [](std::string s) {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+        return s.substr(a, b - a);
+    };
+
+    OverrideKey cur_key{};
+    bool in_section = false;
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        std::string s(line);
+        const size_t cmt = s.find_first_of("#;");
+        if (cmt != std::string::npos) s.resize(cmt);
+        s = trim(std::move(s));
+        if (s.empty()) continue;
+
+        if (s.front() == '[' && s.back() == ']') {
+            const std::string sec = trim(s.substr(1, s.size() - 2));
+            const size_t colon = sec.find(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < sec.size()) {
+                cur_key = { trim(sec.substr(0, colon)), trim(sec.substr(colon + 1)) };
+                auto& pd = out_overrides[cur_key];
+                pd.name = cur_key.second;
+                pd.deltas.clear();
+                in_section = true;
+            } else {
+                in_section = false;
+            }
+            continue;
+        }
+
+        if (!in_section) continue;
+        const size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string bname = trim(s.substr(0, eq));
+        const std::string vals = trim(s.substr(eq + 1));
+        const int bid = find_facial_bone_id(bname.c_str());
+        if (bid < 0) continue;
+
+        float px = 0.0f, py = 0.0f, pz = 0.0f, rx = 0.0f, ry = 0.0f, rz = 0.0f;
+        if (sscanf(vals.c_str(), "%f %f %f %f %f %f", &px, &py, &pz, &rx, &ry, &rz) == 6) {
+            BonePoseDelta d{};
+            d.bone_id = static_cast<uint8_t>(bid);
+            d.dp_fx[0] = px;
+            d.dp_fx[1] = py;
+            d.dp_fx[2] = pz;
+            const float euler[3] = { rx, ry, rz };
+            euler_deg_to_quat_wxyz(euler, d.dq_parent_fx);
+            out_overrides[cur_key].deltas.push_back(d);
+        }
+    }
+
+    fclose(fp);
+    return true;
+}
+
+bool save_overrides_ini(const wchar_t* path, const OverrideMap& overrides, std::string* out_err)
+{
+    if (!path || !path[0]) {
+        set_err(out_err, "Invalid overrides path");
+        return false;
+    }
+
+    FILE* fp = _wfopen(path, L"w");
+    if (!fp) {
+        set_err(out_err, "Failed to open overrides file for writing");
+        return false;
+    }
+
+    fprintf(fp, "# Drakengard 3 Photo Mode - Per-Character FaceFX Pose Overrides\n");
+    fprintf(fp, "# Format: [CharacterKey:PoseName]\n");
+    fprintf(fp, "# BoneName = dp_x dp_y dp_z rot_x_deg rot_y_deg rot_z_deg\n\n");
+
+    for (const auto& [key, pose] : overrides) {
+        fprintf(fp, "[%s:%s]\n", key.first.c_str(), key.second.c_str());
+        for (const auto& d : pose.deltas) {
+            if (d.bone_id >= FB_Count) continue;
+            float euler[3] = {};
+            quat_wxyz_to_euler_deg(d.dq_parent_fx, euler);
+            fprintf(fp, "%s = %.4f %.4f %.4f %.2f %.2f %.2f\n",
+                    facial_bone_name(d.bone_id),
+                    (double)d.dp_fx[0], (double)d.dp_fx[1], (double)d.dp_fx[2],
+                    (double)euler[0], (double)euler[1], (double)euler[2]);
+        }
+        fprintf(fp, "\n");
+    }
+
+    fclose(fp);
+    return true;
+}
+
 int find_facial_bone_id(const char* name)
 {
     if (!name || !name[0]) return -1;

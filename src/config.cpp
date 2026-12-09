@@ -160,6 +160,7 @@ void config_load(const wchar_t* dir, FreeCamConfig& cfg)
     cfg.log_view = get_bool("DOD3_FREECAM_LOG", false);
     cfg.start_frozen = get_bool("DOD3_FREECAM_START_FROZEN", true);
     cfg.start_hide_hud = get_bool("DOD3_FREECAM_START_HIDE_HUD", true);
+    cfg.face_editor = get_bool("DOD3_FACE_EDITOR", false);
 
     cfg.speed = get_float("DOD3_FREECAM_SPEED", 5.0f, 40000.0f, 600.0f);
     cfg.sens = get_float("DOD3_FREECAM_SENS", 0.05f, 20.0f, 1.0f);

@@ -3,6 +3,7 @@
 #include "input.h"
 #include "log.h"
 #include "overlay.h"
+#include "ue3/bloom.h"
 #include "ue3/dof.h"
 #include "ue3/face.h"
 #include "ue3/facefx_loader.h"
@@ -425,6 +426,98 @@ void draw_dof_tab()
     ImGui::TextDisabled("Note: Requires DOF enabled in game graphics settings.");
 }
 
+void draw_bloom_tab()
+{
+    const BloomUiStatus st = bloom_get_status();
+    if (!st.ready) {
+        ImGui::TextDisabled("Waiting for UE3 post-process reflection...");
+        return;
+    }
+
+    BloomParams p = bloom_get_params();
+    bool changed = false;
+
+    // 1. Mode selector
+    ImGui::TextUnformatted("Bloom Mode");
+    int mode = static_cast<int>(p.mode);
+    if (ImGui::RadioButton("Game Default##bloom", &mode, static_cast<int>(BloomMode::GameDefault))) changed = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Off##bloom_mode", &mode, static_cast<int>(BloomMode::Disabled))) changed = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Custom##bloom", &mode, static_cast<int>(BloomMode::Custom))) changed = true;
+    if (changed) {
+        p.mode = static_cast<BloomMode>(mode);
+    }
+
+    ImGui::Separator();
+
+    // 2. Quick Presets & Actions
+    ImGui::TextUnformatted("Presets");
+    if (ImGui::Button("Subtle")) {
+        bloom_apply_preset(BloomPreset::Subtle);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Dreamy")) {
+        bloom_apply_preset(BloomPreset::Dreamy);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Radiant")) {
+        bloom_apply_preset(BloomPreset::Radiant);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Off##bloom_preset")) {
+        bloom_apply_preset(BloomPreset::Off);
+        return;
+    }
+
+    if (ImGui::Button("Sample Game Bloom")) {
+        bloom_request_sample_game();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##bloom")) {
+        bloom_reset();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 3. Bloom parameters (active only in Custom mode)
+    const bool custom = (p.mode == BloomMode::Custom);
+    ImGui::BeginDisabled(!custom);
+
+    ImGui::TextUnformatted("Bloom Parameters");
+    if (ImGui::SliderFloat("Bloom Scale", &p.scale, 0.0f, 10.0f, "%.2f")) changed = true;
+    if (ImGui::SliderFloat("Bloom Threshold", &p.threshold, 0.0f, 4.0f, "%.2f")) changed = true;
+
+    ImGui::BeginDisabled(!st.has_blur_kernel);
+    if (ImGui::SliderFloat("Blur Kernel Size##bloom", &p.blur_kernel_size, 0.0f, 64.0f, "%.1f")) changed = true;
+    ImGui::EndDisabled();
+
+    if (ImGui::SliderFloat("Screen Blend Threshold", &p.screen_blend_threshold, 0.0f, 20.0f, "%.2f")) changed = true;
+
+    if (ImGui::ColorEdit3("Bloom Tint", p.tint)) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("White##bloom_tint")) {
+        p.tint[0] = p.tint[1] = p.tint[2] = 1.0f;
+        changed = true;
+    }
+
+    ImGui::EndDisabled();
+
+    if (changed) {
+        bloom_set_params(p);
+    }
+
+    ImGui::Separator();
+    ImGui::TextDisabled("Game Bloom: %s | Scale %.2f | Thresh %.2f | Kernel %.1f",
+                        st.game_bloom_enabled ? "ON" : "OFF", st.game_scale, st.game_threshold, st.game_blur_kernel);
+    ImGui::TextDisabled("Note: Requires Bloom enabled in game graphics settings.");
+}
+
 void draw_face_editor_window()
 {
     if (!g_editor_open || !face_is_editor_enabled()) return;
@@ -673,6 +766,10 @@ void photomode_ui_draw()
             }
             if (ImGui::BeginTabItem("DOF")) {
                 draw_dof_tab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Bloom")) {
+                draw_bloom_tab();
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

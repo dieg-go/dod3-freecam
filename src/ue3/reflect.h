@@ -122,6 +122,13 @@ struct ReflectedOffsets {
     int dof_eff_focus_distance_off = -1;
     int dof_eff_focus_position_off = -1;
 
+    // UDOFAndBloomEffect direct properties (used when bUseWorldSettings == false)
+    int bloom_eff_scale_off = -1;
+    int bloom_eff_threshold_off = -1;
+    int bloom_eff_tint_off = -1;
+    int bloom_eff_screen_blend_off = -1;
+    int bloom_eff_blur_kernel_off = -1;
+
     int pp_enable_dof_off = -1;
     uint32_t pp_enable_dof_mask = 0;
     int pp_ovr_enable_dof_off = -1;
@@ -166,6 +173,36 @@ struct ReflectedOffsets {
     int pp_dof_interp_dur_off = -1;
     int pp_ovr_dof_interp_dur_off = -1;
     uint32_t pp_ovr_dof_interp_dur_mask = 0;
+
+    // PostProcessSettings Bloom fields & override bitmasks
+    int pp_enable_bloom_off = -1;
+    uint32_t pp_enable_bloom_mask = 0;
+    int pp_ovr_enable_bloom_off = -1;
+    uint32_t pp_ovr_enable_bloom_mask = 0;
+
+    int pp_bloom_scale_off = -1;
+    int pp_ovr_bloom_scale_off = -1;
+    uint32_t pp_ovr_bloom_scale_mask = 0;
+
+    int pp_bloom_threshold_off = -1;
+    int pp_ovr_bloom_threshold_off = -1;
+    uint32_t pp_ovr_bloom_threshold_mask = 0;
+
+    int pp_bloom_tint_off = -1;
+    int pp_ovr_bloom_tint_off = -1;
+    uint32_t pp_ovr_bloom_tint_mask = 0;
+
+    int pp_bloom_screen_blend_off = -1;
+    int pp_ovr_bloom_screen_blend_off = -1;
+    uint32_t pp_ovr_bloom_screen_blend_mask = 0;
+
+    int pp_bloom_interp_dur_off = -1;
+    int pp_ovr_bloom_interp_dur_off = -1;
+    uint32_t pp_ovr_bloom_interp_dur_mask = 0;
+
+    int pp_bloom_blur_kernel_off = -1;
+    int pp_ovr_bloom_blur_kernel_off = -1;
+    uint32_t pp_ovr_bloom_blur_kernel_mask = 0;
 
     // Cached FName indices
     int32_t fname_update_camera = -1;

@@ -277,6 +277,29 @@ void run_reflection_discovery_impl()
         if (void* p = find_property_in_struct(cls_dof, "FocusPosition"))
             g_offsets.dof_eff_focus_position_off = get_prop_offset(p);
     }
+    if (void* cls_bloom = find_class_by_name("DOFAndBloomEffect")) {
+        if (void* p = find_property_in_struct(cls_bloom, "BloomScale"))
+            g_offsets.bloom_eff_scale_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_bloom, "BloomThreshold"))
+            g_offsets.bloom_eff_threshold_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_bloom, "BloomTint"))
+            g_offsets.bloom_eff_tint_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_bloom, "BloomScreenBlendThreshold"))
+            g_offsets.bloom_eff_screen_blend_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_bloom, "BlurBloomKernelSize"))
+            g_offsets.bloom_eff_blur_kernel_off = get_prop_offset(p);
+    } else if (void* cls_uber = find_class_by_name("UberPostProcessEffect")) {
+        if (void* p = find_property_in_struct(cls_uber, "BloomScale"))
+            g_offsets.bloom_eff_scale_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "BloomThreshold"))
+            g_offsets.bloom_eff_threshold_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "BloomTint"))
+            g_offsets.bloom_eff_tint_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "BloomScreenBlendThreshold"))
+            g_offsets.bloom_eff_screen_blend_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "BlurBloomKernelSize"))
+            g_offsets.bloom_eff_blur_kernel_off = get_prop_offset(p);
+    }
     if (void* st_ppi = find_struct_by_name("CurrentPostProcessVolumeInfo")) {
         if (void* p = find_property_in_struct(st_ppi, "LastSettings")) {
             g_offsets.pp_info_last_settings_off = get_prop_offset(p);
@@ -336,6 +359,31 @@ void run_reflection_discovery_impl()
         get_off("DOF_InterpolationDuration", g_offsets.pp_dof_interp_dur_off);
         get_bool("bOverride_DOF_InterpolationDuration", g_offsets.pp_ovr_dof_interp_dur_off,
                  g_offsets.pp_ovr_dof_interp_dur_mask);
+
+        get_bool("bEnableBloom", g_offsets.pp_enable_bloom_off, g_offsets.pp_enable_bloom_mask);
+        get_bool("bOverride_EnableBloom", g_offsets.pp_ovr_enable_bloom_off, g_offsets.pp_ovr_enable_bloom_mask);
+
+        get_off("Bloom_Scale", g_offsets.pp_bloom_scale_off);
+        get_bool("bOverride_Bloom_Scale", g_offsets.pp_ovr_bloom_scale_off, g_offsets.pp_ovr_bloom_scale_mask);
+
+        get_off("Bloom_Threshold", g_offsets.pp_bloom_threshold_off);
+        get_bool("bOverride_Bloom_Threshold", g_offsets.pp_ovr_bloom_threshold_off,
+                 g_offsets.pp_ovr_bloom_threshold_mask);
+
+        get_off("Bloom_Tint", g_offsets.pp_bloom_tint_off);
+        get_bool("bOverride_Bloom_Tint", g_offsets.pp_ovr_bloom_tint_off, g_offsets.pp_ovr_bloom_tint_mask);
+
+        get_off("Bloom_ScreenBlendThreshold", g_offsets.pp_bloom_screen_blend_off);
+        get_bool("bOverride_Bloom_ScreenBlendThreshold", g_offsets.pp_ovr_bloom_screen_blend_off,
+                 g_offsets.pp_ovr_bloom_screen_blend_mask);
+
+        get_off("Bloom_InterpolationDuration", g_offsets.pp_bloom_interp_dur_off);
+        get_bool("bOverride_Bloom_InterpolationDuration", g_offsets.pp_ovr_bloom_interp_dur_off,
+                 g_offsets.pp_ovr_bloom_interp_dur_mask);
+
+        get_off("DOF_BlurBloomKernelSize", g_offsets.pp_bloom_blur_kernel_off);
+        get_bool("bOverride_DOF_BlurBloomKernelSize", g_offsets.pp_ovr_bloom_blur_kernel_off,
+                 g_offsets.pp_ovr_bloom_blur_kernel_mask);
     }
 
     // Resolve USqex03GameBGMManager::SetForcePauseAudio via exec thunk vtable call (FF 90 <disp32>)
@@ -415,6 +463,16 @@ void run_reflection_discovery_impl()
                g_offsets.ppe_use_world_settings_off, g_offsets.ppe_use_world_settings_mask,
                g_offsets.dof_eff_focus_distance_off, g_offsets.dof_eff_focus_inner_radius_off,
                g_offsets.dof_eff_blur_kernel_off, g_offsets.dof_eff_falloff_off);
+    log_printf("[ue3] Bloom/PP: bEnableBloom=+0x%X(0x%X) bOvrEnableBloom=+0x%X(0x%X) Scale=+0x%X Thresh=+0x%X "
+               "Tint=+0x%X ScreenBlend=+0x%X Kernel=+0x%X Interp=+0x%X",
+               g_offsets.pp_enable_bloom_off, g_offsets.pp_enable_bloom_mask,
+               g_offsets.pp_ovr_enable_bloom_off, g_offsets.pp_ovr_enable_bloom_mask,
+               g_offsets.pp_bloom_scale_off, g_offsets.pp_bloom_threshold_off,
+               g_offsets.pp_bloom_tint_off, g_offsets.pp_bloom_screen_blend_off,
+               g_offsets.pp_bloom_blur_kernel_off, g_offsets.pp_bloom_interp_dur_off);
+    log_printf("[ue3] BloomEffect: Scale=+0x%X Thresh=+0x%X Tint=+0x%X ScreenBlend=+0x%X Kernel=+0x%X",
+               g_offsets.bloom_eff_scale_off, g_offsets.bloom_eff_threshold_off, g_offsets.bloom_eff_tint_off,
+               g_offsets.bloom_eff_screen_blend_off, g_offsets.bloom_eff_blur_kernel_off);
     log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d PostRender=%d",
                g_offsets.fname_update_camera, g_offsets.fname_player_tick, g_offsets.fname_get_fov_angle,
                g_offsets.fname_get_player_view_point, g_offsets.fname_post_render);

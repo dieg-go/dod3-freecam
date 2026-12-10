@@ -1,5 +1,6 @@
 #include "ue3/dof.h"
 #include "ue3/face.h"
+#include "ue3/postprocess.h"
 #include "ue3/reflect.h"
 #include "ue3/scanner.h"
 #include "log.h"
@@ -17,9 +18,6 @@ namespace {
 
 constexpr float kRadian = 3.14159265358979f / 180.0f;
 constexpr float kUnitsPerDegree = 65536.0f / 360.0f;
-
-using FnOverridePP = void(__fastcall*)(void* local_player, const void* pp_settings, float blend_in_time);
-using FnClearPP = void(__fastcall*)(void* local_player, float blend_out_time);
 
 struct GameDofSnapshot {
     bool enable_dof = false;
@@ -63,78 +61,17 @@ GameDofSnapshot g_game_snap{};
 std::vector<EffectDofSnapshot> g_saved_effects;
 bool g_logged_chains = false;
 
-float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
-
 DofParams clamp_params(DofParams p)
 {
-    p.focus_offset = clampf(p.focus_offset, -500.0f, 500.0f);
-    p.focus_distance = clampf(p.focus_distance, 10.0f, 10000.0f);
-    p.focus_inner_radius = clampf(p.focus_inner_radius, 5.0f, 5000.0f);
-    p.blur_kernel_size = clampf(p.blur_kernel_size, 0.0f, 64.0f);
-    p.falloff_exponent = clampf(p.falloff_exponent, 0.5f, 8.0f);
-    p.max_far_blur = clampf(p.max_far_blur, 0.0f, 1.0f);
-    p.max_near_blur = clampf(p.max_near_blur, 0.0f, 1.0f);
-    p.min_blur = clampf(p.min_blur, 0.0f, 1.0f);
+    p.focus_offset = ue3::pp_clampf(p.focus_offset, -500.0f, 500.0f);
+    p.focus_distance = ue3::pp_clampf(p.focus_distance, 10.0f, 10000.0f);
+    p.focus_inner_radius = ue3::pp_clampf(p.focus_inner_radius, 5.0f, 5000.0f);
+    p.blur_kernel_size = ue3::pp_clampf(p.blur_kernel_size, 0.0f, 64.0f);
+    p.falloff_exponent = ue3::pp_clampf(p.falloff_exponent, 0.5f, 8.0f);
+    p.max_far_blur = ue3::pp_clampf(p.max_far_blur, 0.0f, 1.0f);
+    p.max_near_blur = ue3::pp_clampf(p.max_near_blur, 0.0f, 1.0f);
+    p.min_blur = ue3::pp_clampf(p.min_blur, 0.0f, 1.0f);
     return p;
-}
-
-bool read_bool(const uint8_t* base, int off, uint32_t mask, int max_sz)
-{
-    if (!base || off < 0 || mask == 0 || (max_sz > 0 && off + 4 > max_sz)) return false;
-    uint32_t bits = 0;
-    memcpy(&bits, base + off, 4);
-    return (bits & mask) != 0;
-}
-
-void write_bool(uint8_t* base, int off, uint32_t mask, bool val, int max_sz)
-{
-    if (!base || off < 0 || mask == 0 || (max_sz > 0 && off + 4 > max_sz)) return;
-    uint32_t bits = 0;
-    memcpy(&bits, base + off, 4);
-    if (val) bits |= mask;
-    else bits &= ~mask;
-    memcpy(base + off, &bits, 4);
-}
-
-float read_float(const uint8_t* base, int off, float fallback, int max_sz)
-{
-    if (!base || off < 0 || (max_sz > 0 && off + 4 > max_sz)) return fallback;
-    float v = fallback;
-    memcpy(&v, base + off, 4);
-    return isfinite(v) ? v : fallback;
-}
-
-void write_float(uint8_t* base, int off, float val, int max_sz)
-{
-    if (!base || off < 0 || (max_sz > 0 && off + 4 > max_sz)) return;
-    memcpy(base + off, &val, 4);
-}
-
-uint8_t read_u8(const uint8_t* base, int off, uint8_t fallback, int max_sz)
-{
-    if (!base || off < 0 || (max_sz > 0 && off + 1 > max_sz)) return fallback;
-    return base[off];
-}
-
-void write_u8(uint8_t* base, int off, uint8_t val, int max_sz)
-{
-    if (!base || off < 0 || (max_sz > 0 && off + 1 > max_sz)) return;
-    base[off] = val;
-}
-
-void read_vec3(const uint8_t* base, int off, float out[3], int max_sz)
-{
-    if (!base || off < 0 || (max_sz > 0 && off + 12 > max_sz)) {
-        out[0] = out[1] = out[2] = 0.0f;
-        return;
-    }
-    memcpy(out, base + off, 12);
-}
-
-void write_vec3(uint8_t* base, int off, const float in[3], int max_sz)
-{
-    if (!base || off < 0 || (max_sz > 0 && off + 12 > max_sz)) return;
-    memcpy(base + off, in, 12);
 }
 
 bool is_dof_effect_object(void* eff)
@@ -153,17 +90,17 @@ bool read_effect_snapshot_safe(void* eff, EffectDofSnapshot& out)
     const auto* b = reinterpret_cast<const uint8_t*>(eff);
     out.effect = eff;
     __try {
-        out.show_in_game = read_bool(b, off.ppe_show_in_game_off, off.ppe_show_in_game_mask, 0);
-        out.use_world_settings = read_bool(b, off.ppe_use_world_settings_off, off.ppe_use_world_settings_mask, 0);
-        out.falloff = read_float(b, off.dof_eff_falloff_off, 2.0f, 0);
-        out.blur_kernel = read_float(b, off.dof_eff_blur_kernel_off, 16.0f, 0);
-        out.max_near = read_float(b, off.dof_eff_max_near_off, 1.0f, 0);
-        out.min_blur = read_float(b, off.dof_eff_min_blur_off, 0.0f, 0);
-        out.max_far = read_float(b, off.dof_eff_max_far_off, 1.0f, 0);
-        out.focus_type = read_u8(b, off.dof_eff_focus_type_off, 0, 0);
-        out.focus_inner_radius = read_float(b, off.dof_eff_focus_inner_radius_off, 200.0f, 0);
-        out.focus_distance = read_float(b, off.dof_eff_focus_distance_off, 500.0f, 0);
-        read_vec3(b, off.dof_eff_focus_position_off, out.focus_position, 0);
+        out.show_in_game = ue3::pp_read_bool(b, off.ppe_show_in_game_off, off.ppe_show_in_game_mask, 0);
+        out.use_world_settings = ue3::pp_read_bool(b, off.ppe_use_world_settings_off, off.ppe_use_world_settings_mask, 0);
+        out.falloff = ue3::pp_read_float(b, off.dof_eff_falloff_off, 2.0f, 0);
+        out.blur_kernel = ue3::pp_read_float(b, off.dof_eff_blur_kernel_off, 16.0f, 0);
+        out.max_near = ue3::pp_read_float(b, off.dof_eff_max_near_off, 1.0f, 0);
+        out.min_blur = ue3::pp_read_float(b, off.dof_eff_min_blur_off, 0.0f, 0);
+        out.max_far = ue3::pp_read_float(b, off.dof_eff_max_far_off, 1.0f, 0);
+        out.focus_type = ue3::pp_read_u8(b, off.dof_eff_focus_type_off, 0, 0);
+        out.focus_inner_radius = ue3::pp_read_float(b, off.dof_eff_focus_inner_radius_off, 200.0f, 0);
+        out.focus_distance = ue3::pp_read_float(b, off.dof_eff_focus_distance_off, 500.0f, 0);
+        ue3::pp_read_vec3(b, off.dof_eff_focus_position_off, out.focus_position, 0);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -177,19 +114,19 @@ bool write_effect_dof_safe(void* eff, const DofParams& p, float effective_dist)
     auto* b = reinterpret_cast<uint8_t*>(eff);
     __try {
         if (p.mode == DofMode::Disabled) {
-            write_float(b, off.dof_eff_blur_kernel_off, 0.0f, 0);
-            write_float(b, off.dof_eff_max_near_off, 0.0f, 0);
-            write_float(b, off.dof_eff_max_far_off, 0.0f, 0);
-            write_float(b, off.dof_eff_min_blur_off, 0.0f, 0);
+            ue3::pp_write_float(b, off.dof_eff_blur_kernel_off, 0.0f, 0);
+            ue3::pp_write_float(b, off.dof_eff_max_near_off, 0.0f, 0);
+            ue3::pp_write_float(b, off.dof_eff_max_far_off, 0.0f, 0);
+            ue3::pp_write_float(b, off.dof_eff_min_blur_off, 0.0f, 0);
         } else {
-            write_u8(b, off.dof_eff_focus_type_off, 0 /* FOCUS_Distance */, 0);
-            write_float(b, off.dof_eff_focus_distance_off, effective_dist, 0);
-            write_float(b, off.dof_eff_focus_inner_radius_off, p.focus_inner_radius, 0);
-            write_float(b, off.dof_eff_blur_kernel_off, p.blur_kernel_size, 0);
-            write_float(b, off.dof_eff_falloff_off, p.falloff_exponent, 0);
-            write_float(b, off.dof_eff_max_far_off, p.max_far_blur, 0);
-            write_float(b, off.dof_eff_max_near_off, p.max_near_blur, 0);
-            write_float(b, off.dof_eff_min_blur_off, p.min_blur, 0);
+            ue3::pp_write_u8(b, off.dof_eff_focus_type_off, 0 /* FOCUS_Distance */, 0);
+            ue3::pp_write_float(b, off.dof_eff_focus_distance_off, effective_dist, 0);
+            ue3::pp_write_float(b, off.dof_eff_focus_inner_radius_off, p.focus_inner_radius, 0);
+            ue3::pp_write_float(b, off.dof_eff_blur_kernel_off, p.blur_kernel_size, 0);
+            ue3::pp_write_float(b, off.dof_eff_falloff_off, p.falloff_exponent, 0);
+            ue3::pp_write_float(b, off.dof_eff_max_far_off, p.max_far_blur, 0);
+            ue3::pp_write_float(b, off.dof_eff_max_near_off, p.max_near_blur, 0);
+            ue3::pp_write_float(b, off.dof_eff_min_blur_off, p.min_blur, 0);
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -203,15 +140,15 @@ bool restore_effect_snapshot_safe(const EffectDofSnapshot& snap)
     const auto& off = ue3::offsets();
     auto* b = reinterpret_cast<uint8_t*>(snap.effect);
     __try {
-        write_float(b, off.dof_eff_falloff_off, snap.falloff, 0);
-        write_float(b, off.dof_eff_blur_kernel_off, snap.blur_kernel, 0);
-        write_float(b, off.dof_eff_max_near_off, snap.max_near, 0);
-        write_float(b, off.dof_eff_min_blur_off, snap.min_blur, 0);
-        write_float(b, off.dof_eff_max_far_off, snap.max_far, 0);
-        write_u8(b, off.dof_eff_focus_type_off, snap.focus_type, 0);
-        write_float(b, off.dof_eff_focus_inner_radius_off, snap.focus_inner_radius, 0);
-        write_float(b, off.dof_eff_focus_distance_off, snap.focus_distance, 0);
-        write_vec3(b, off.dof_eff_focus_position_off, snap.focus_position, 0);
+        ue3::pp_write_float(b, off.dof_eff_falloff_off, snap.falloff, 0);
+        ue3::pp_write_float(b, off.dof_eff_blur_kernel_off, snap.blur_kernel, 0);
+        ue3::pp_write_float(b, off.dof_eff_max_near_off, snap.max_near, 0);
+        ue3::pp_write_float(b, off.dof_eff_min_blur_off, snap.min_blur, 0);
+        ue3::pp_write_float(b, off.dof_eff_max_far_off, snap.max_far, 0);
+        ue3::pp_write_u8(b, off.dof_eff_focus_type_off, snap.focus_type, 0);
+        ue3::pp_write_float(b, off.dof_eff_focus_inner_radius_off, snap.focus_inner_radius, 0);
+        ue3::pp_write_float(b, off.dof_eff_focus_distance_off, snap.focus_distance, 0);
+        ue3::pp_write_vec3(b, off.dof_eff_focus_position_off, snap.focus_position, 0);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -250,8 +187,8 @@ void collect_chain_dof_effects(void* chain, const char* src_label, std::vector<v
                 ue3::read_fname(fn, eff_name, sizeof(eff_name));
             }
             const auto* eb = reinterpret_cast<const uint8_t*>(eff);
-            const bool show = read_bool(eb, off.ppe_show_in_game_off, off.ppe_show_in_game_mask, 0);
-            const bool use_ws = read_bool(eb, off.ppe_use_world_settings_off, off.ppe_use_world_settings_mask, 0);
+            const bool show = ue3::pp_read_bool(eb, off.ppe_show_in_game_off, off.ppe_show_in_game_mask, 0);
+            const bool use_ws = ue3::pp_read_bool(eb, off.ppe_use_world_settings_off, off.ppe_use_world_settings_mask, 0);
             if (is_dof) {
                 EffectDofSnapshot es{};
                 read_effect_snapshot_safe(eff, es);
@@ -315,17 +252,17 @@ bool read_snapshot_safe(const uint8_t* pp, GameDofSnapshot& out)
     const auto& off = ue3::offsets();
     const int sz = ue3::globals().pp_settings_size;
     __try {
-        out.enable_dof = read_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, sz);
-        out.falloff = read_float(pp, off.pp_dof_falloff_off, 2.0f, sz);
-        out.blur_kernel = read_float(pp, off.pp_dof_blur_kernel_off, 16.0f, sz);
-        out.max_near = read_float(pp, off.pp_dof_max_near_off, 1.0f, sz);
-        out.min_blur = read_float(pp, off.pp_dof_min_blur_off, 0.0f, sz);
-        out.max_far = read_float(pp, off.pp_dof_max_far_off, 1.0f, sz);
-        out.focus_type = read_u8(pp, off.pp_dof_focus_type_off, 0, sz);
-        out.focus_inner_radius = read_float(pp, off.pp_dof_focus_inner_radius_off, 200.0f, sz);
-        out.focus_distance = read_float(pp, off.pp_dof_focus_distance_off, 500.0f, sz);
-        read_vec3(pp, off.pp_dof_focus_position_off, out.focus_position, sz);
-        out.interp_dur = read_float(pp, off.pp_dof_interp_dur_off, 1.0f, sz);
+        out.enable_dof = ue3::pp_read_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, sz);
+        out.falloff = ue3::pp_read_float(pp, off.pp_dof_falloff_off, 2.0f, sz);
+        out.blur_kernel = ue3::pp_read_float(pp, off.pp_dof_blur_kernel_off, 16.0f, sz);
+        out.max_near = ue3::pp_read_float(pp, off.pp_dof_max_near_off, 1.0f, sz);
+        out.min_blur = ue3::pp_read_float(pp, off.pp_dof_min_blur_off, 0.0f, sz);
+        out.max_far = ue3::pp_read_float(pp, off.pp_dof_max_far_off, 1.0f, sz);
+        out.focus_type = ue3::pp_read_u8(pp, off.pp_dof_focus_type_off, 0, sz);
+        out.focus_inner_radius = ue3::pp_read_float(pp, off.pp_dof_focus_inner_radius_off, 200.0f, sz);
+        out.focus_distance = ue3::pp_read_float(pp, off.pp_dof_focus_distance_off, 500.0f, sz);
+        ue3::pp_read_vec3(pp, off.pp_dof_focus_position_off, out.focus_position, sz);
+        out.interp_dur = ue3::pp_read_float(pp, off.pp_dof_interp_dur_off, 1.0f, sz);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -337,17 +274,17 @@ bool restore_snapshot_safe(uint8_t* pp, const GameDofSnapshot& snap)
     const auto& off = ue3::offsets();
     const int sz = ue3::globals().pp_settings_size;
     __try {
-        write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, snap.enable_dof, sz);
-        write_float(pp, off.pp_dof_falloff_off, snap.falloff, sz);
-        write_float(pp, off.pp_dof_blur_kernel_off, snap.blur_kernel, sz);
-        write_float(pp, off.pp_dof_max_near_off, snap.max_near, sz);
-        write_float(pp, off.pp_dof_min_blur_off, snap.min_blur, sz);
-        write_float(pp, off.pp_dof_max_far_off, snap.max_far, sz);
-        write_u8(pp, off.pp_dof_focus_type_off, snap.focus_type, sz);
-        write_float(pp, off.pp_dof_focus_inner_radius_off, snap.focus_inner_radius, sz);
-        write_float(pp, off.pp_dof_focus_distance_off, snap.focus_distance, sz);
-        write_vec3(pp, off.pp_dof_focus_position_off, snap.focus_position, sz);
-        write_float(pp, off.pp_dof_interp_dur_off, snap.interp_dur, sz);
+        ue3::pp_write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, snap.enable_dof, sz);
+        ue3::pp_write_float(pp, off.pp_dof_falloff_off, snap.falloff, sz);
+        ue3::pp_write_float(pp, off.pp_dof_blur_kernel_off, snap.blur_kernel, sz);
+        ue3::pp_write_float(pp, off.pp_dof_max_near_off, snap.max_near, sz);
+        ue3::pp_write_float(pp, off.pp_dof_min_blur_off, snap.min_blur, sz);
+        ue3::pp_write_float(pp, off.pp_dof_max_far_off, snap.max_far, sz);
+        ue3::pp_write_u8(pp, off.pp_dof_focus_type_off, snap.focus_type, sz);
+        ue3::pp_write_float(pp, off.pp_dof_focus_inner_radius_off, snap.focus_inner_radius, sz);
+        ue3::pp_write_float(pp, off.pp_dof_focus_distance_off, snap.focus_distance, sz);
+        ue3::pp_write_vec3(pp, off.pp_dof_focus_position_off, snap.focus_position, sz);
+        ue3::pp_write_float(pp, off.pp_dof_interp_dur_off, snap.interp_dur, sz);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -360,38 +297,38 @@ void write_dof_fields(uint8_t* pp, const DofParams& p, float effective_dist, boo
 
     if (p.mode == DofMode::Disabled) {
         if (write_overrides) {
-            write_bool(pp, off.pp_ovr_enable_dof_off, off.pp_ovr_enable_dof_mask, true, max_sz);
-            write_bool(pp, off.pp_ovr_dof_interp_dur_off, off.pp_ovr_dof_interp_dur_mask, true, max_sz);
+            ue3::pp_write_bool(pp, off.pp_ovr_enable_dof_off, off.pp_ovr_enable_dof_mask, true, max_sz);
+            ue3::pp_write_bool(pp, off.pp_ovr_dof_interp_dur_off, off.pp_ovr_dof_interp_dur_mask, true, max_sz);
         }
-        write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, false, max_sz);
-        write_float(pp, off.pp_dof_interp_dur_off, 0.0f, max_sz);
+        ue3::pp_write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, false, max_sz);
+        ue3::pp_write_float(pp, off.pp_dof_interp_dur_off, 0.0f, max_sz);
         return;
     }
 
     // DofMode::Custom
     if (write_overrides) {
-        write_bool(pp, off.pp_ovr_enable_dof_off, off.pp_ovr_enable_dof_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_focus_type_off, off.pp_ovr_dof_focus_type_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_focus_distance_off, off.pp_ovr_dof_focus_distance_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_focus_inner_radius_off, off.pp_ovr_dof_focus_inner_radius_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_blur_kernel_off, off.pp_ovr_dof_blur_kernel_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_falloff_off, off.pp_ovr_dof_falloff_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_max_far_off, off.pp_ovr_dof_max_far_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_max_near_off, off.pp_ovr_dof_max_near_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_min_blur_off, off.pp_ovr_dof_min_blur_mask, true, max_sz);
-        write_bool(pp, off.pp_ovr_dof_interp_dur_off, off.pp_ovr_dof_interp_dur_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_enable_dof_off, off.pp_ovr_enable_dof_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_focus_type_off, off.pp_ovr_dof_focus_type_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_focus_distance_off, off.pp_ovr_dof_focus_distance_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_focus_inner_radius_off, off.pp_ovr_dof_focus_inner_radius_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_blur_kernel_off, off.pp_ovr_dof_blur_kernel_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_falloff_off, off.pp_ovr_dof_falloff_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_max_far_off, off.pp_ovr_dof_max_far_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_max_near_off, off.pp_ovr_dof_max_near_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_min_blur_off, off.pp_ovr_dof_min_blur_mask, true, max_sz);
+        ue3::pp_write_bool(pp, off.pp_ovr_dof_interp_dur_off, off.pp_ovr_dof_interp_dur_mask, true, max_sz);
     }
 
-    write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, true, max_sz);
-    write_u8(pp, off.pp_dof_focus_type_off, 0 /* FOCUS_Distance */, max_sz);
-    write_float(pp, off.pp_dof_focus_distance_off, effective_dist, max_sz);
-    write_float(pp, off.pp_dof_focus_inner_radius_off, p.focus_inner_radius, max_sz);
-    write_float(pp, off.pp_dof_blur_kernel_off, p.blur_kernel_size, max_sz);
-    write_float(pp, off.pp_dof_falloff_off, p.falloff_exponent, max_sz);
-    write_float(pp, off.pp_dof_max_far_off, p.max_far_blur, max_sz);
-    write_float(pp, off.pp_dof_max_near_off, p.max_near_blur, max_sz);
-    write_float(pp, off.pp_dof_min_blur_off, p.min_blur, max_sz);
-    write_float(pp, off.pp_dof_interp_dur_off, 0.0f, max_sz);
+    ue3::pp_write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, true, max_sz);
+    ue3::pp_write_u8(pp, off.pp_dof_focus_type_off, 0 /* FOCUS_Distance */, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_focus_distance_off, effective_dist, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_focus_inner_radius_off, p.focus_inner_radius, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_blur_kernel_off, p.blur_kernel_size, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_falloff_off, p.falloff_exponent, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_max_far_off, p.max_far_blur, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_max_near_off, p.max_near_blur, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_min_blur_off, p.min_blur, max_sz);
+    ue3::pp_write_float(pp, off.pp_dof_interp_dur_off, 0.0f, max_sz);
 }
 
 bool write_dof_fields_safe(uint8_t* pp, const DofParams& p, float effective_dist, bool write_overrides, int max_sz)
@@ -404,69 +341,20 @@ bool write_dof_fields_safe(uint8_t* pp, const DofParams& p, float effective_dist
     }
 }
 
-bool call_override_pp_safe(void* local_player, const void* pp_buf, float blend_in_time)
-{
-    const int vtoff = ue3::globals().lp_override_pp_vtoff;
-    if (vtoff < 0 || !ue3::is_valid_uobject(local_player)) return false;
-    void** vtable = nullptr;
-    memcpy(&vtable, local_player, sizeof(vtable));
-    if (!ue3::ptr_plausible(vtable)) return false;
-    void* fn = vtable[vtoff / sizeof(void*)];
-    if (!ue3::in_text_section(fn)) return false;
-
-    __try {
-        reinterpret_cast<FnOverridePP>(fn)(local_player, pp_buf, blend_in_time);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool call_clear_pp_safe(void* local_player, float blend_out_time)
-{
-    const int vtoff = ue3::globals().lp_clear_pp_vtoff;
-    if (vtoff < 0 || !ue3::is_valid_uobject(local_player)) return false;
-    void** vtable = nullptr;
-    memcpy(&vtable, local_player, sizeof(vtable));
-    if (!ue3::ptr_plausible(vtable)) return false;
-    void* fn = vtable[vtoff / sizeof(void*)];
-    if (!ue3::in_text_section(fn)) return false;
-
-    __try {
-        reinterpret_cast<FnClearPP>(fn)(local_player, blend_out_time);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-uint8_t* get_last_pp_settings(void* local_player)
-{
-    const auto& off = ue3::offsets();
-    if (!ue3::is_valid_uobject(local_player)) return nullptr;
-    if (off.lp_current_pp_info_off < 0 || off.pp_info_last_settings_off < 0) return nullptr;
-    return reinterpret_cast<uint8_t*>(local_player) + off.lp_current_pp_info_off + off.pp_info_last_settings_off;
-}
-
 bool is_dof_reflection_ready()
 {
     const auto& off = ue3::offsets();
-    return ue3::is_reflection_ready() && off.lp_current_pp_info_off >= 0 && off.pp_info_last_settings_off >= 0 &&
-           off.pp_enable_dof_off >= 0 && off.pp_dof_focus_distance_off >= 0 && off.pp_dof_focus_inner_radius_off >= 0 &&
-           off.pp_dof_blur_kernel_off >= 0 && ue3::globals().pp_settings_size > 0 &&
-           ue3::globals().pp_settings_size <= 1024;
+    return ue3::pp_is_base_reflection_ready() && off.pp_enable_dof_off >= 0 && off.pp_dof_focus_distance_off >= 0 &&
+           off.pp_dof_focus_inner_radius_off >= 0 && off.pp_dof_blur_kernel_off >= 0;
 }
 
 void clear_override_now(void* local_player)
 {
     if (!g_override_applied) return;
     void* lp = ue3::is_valid_uobject(local_player) ? local_player : g_last_local_player;
-    if (ue3::is_valid_uobject(lp)) {
-        call_clear_pp_safe(lp, 0.0f);
-        if (g_has_saved_snap) {
-            if (uint8_t* last_pp = get_last_pp_settings(lp)) {
-                restore_snapshot_safe(last_pp, g_game_snap);
-            }
+    if (ue3::is_valid_uobject(lp) && g_has_saved_snap) {
+        if (uint8_t* last_pp = ue3::pp_get_last_settings(lp)) {
+            restore_snapshot_safe(last_pp, g_game_snap);
         }
     }
     for (const auto& es : g_saved_effects) {
@@ -588,14 +476,16 @@ DofUiStatus dof_get_status()
 
 namespace ue3 {
 
-void dof_pre_calc_scene_view(void* local_player, void* pawn, const FreeCamPov& pov, bool photomode_active)
+void dof_pre_calc_scene_view_step(void* local_player, void* pawn, const FreeCamPov& pov, bool photomode_active,
+                                  uint8_t* pp_buf, int pp_sz, bool* out_wants_override)
 {
+    if (out_wants_override) *out_wants_override = false;
     if (is_valid_uobject(local_player)) {
         g_last_local_player = local_player;
     }
 
     const bool ready = is_dof_reflection_ready();
-    uint8_t* last_pp = ready ? get_last_pp_settings(local_player) : nullptr;
+    uint8_t* last_pp = ready ? pp_get_last_settings(local_player) : nullptr;
     if (!ready || !last_pp) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_status.ready = false;
@@ -672,7 +562,7 @@ void dof_pre_calc_scene_view(void* local_player, void* pawn, const FreeCamPov& p
     bool af_using_head = false;
     const bool af_has_target = compute_autofocus_depth(pawn, pov, af_depth, af_using_head);
     const float effective_dist =
-        (params.auto_focus && af_has_target) ? clampf(af_depth + params.focus_offset, 1.0f, 50000.0f)
+        (params.auto_focus && af_has_target) ? pp_clampf(af_depth + params.focus_offset, 1.0f, 50000.0f)
                                              : params.focus_distance;
 
     // Publish live status for UI readout.
@@ -719,11 +609,11 @@ void dof_pre_calc_scene_view(void* local_player, void* pawn, const FreeCamPov& p
                    (double)g_status.game_inner_radius, (double)g_status.game_blur_kernel);
     }
 
-    // 1. Apply via ULocalPlayer::OverridePostProcessSettings(buf, 0.0f) for effects with bUseWorldSettings=true.
-    alignas(16) uint8_t pp_buf[1024] = {};
-    const int pp_sz = globals().pp_settings_size;
-    write_dof_fields(pp_buf, params, effective_dist, /*write_overrides=*/true, pp_sz);
-    call_override_pp_safe(local_player, pp_buf, 0.0f);
+    // 1. Populate shared pp_buf for ULocalPlayer::OverridePostProcessSettings (for bUseWorldSettings=true).
+    if (pp_buf && pp_sz > 0) {
+        write_dof_fields(pp_buf, params, effective_dist, /*write_overrides=*/true, pp_sz);
+        if (out_wants_override) *out_wants_override = true;
+    }
 
     // 2. Sync CurrentPPInfo.LastSettings directly so WorldSettings-driven DOF updates instantaneously while frozen.
     write_dof_fields_safe(last_pp, params, effective_dist, /*write_overrides=*/false, pp_sz);

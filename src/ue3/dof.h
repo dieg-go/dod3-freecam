@@ -54,8 +54,9 @@ DofUiStatus dof_get_status();
 
 namespace dod3::ue3 {
 
-// Called on the game thread inside ULocalPlayer::CalcSceneView before the original call.
-void dof_pre_calc_scene_view(void* local_player, void* pawn, const FreeCamPov& pov, bool photomode_active);
+// Called on the game thread by postprocess_pre_calc_scene_view().
+void dof_pre_calc_scene_view_step(void* local_player, void* pawn, const FreeCamPov& pov, bool photomode_active,
+                                  uint8_t* pp_buf, int pp_sz, bool* out_wants_override);
 
 // Called on Photo Mode exit or mod shutdown to restore the game's original DOF.
 void dof_on_photomode_exit();

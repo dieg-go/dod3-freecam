@@ -28,7 +28,8 @@ FnResizeBuffers g_orig_resize_buffers = nullptr;
 void* g_present_target = nullptr;
 void* g_resize_target = nullptr;
 
-std::mutex g_mu;
+std::recursive_mutex g_mu;
+thread_local bool tl_in_present_lock = false;
 std::atomic<bool> g_visible{ false };
 std::atomic<bool> g_imgui_ready{ false };
 std::atomic<bool> g_shutting_down{ false };
@@ -194,7 +195,7 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain* swap_chain, UINT sync_int
 
     if (!g_shutting_down.load(std::memory_order_acquire) && !g_visible.load(std::memory_order_acquire)) {
         if (g_polled_mouse_down[0] || g_polled_mouse_down[1] || g_polled_mouse_down[2]) {
-            std::lock_guard<std::mutex> lk(g_mu);
+            std::lock_guard<std::recursive_mutex> lk(g_mu);
             if (g_imgui_ready.load(std::memory_order_relaxed) && ImGui::GetCurrentContext()) {
                 ImGuiIO& io = ImGui::GetIO();
                 for (int i = 0; i < 3; i++) {
@@ -209,7 +210,11 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain* swap_chain, UINT sync_int
 
     if (!g_shutting_down.load(std::memory_order_acquire) && g_visible.load(std::memory_order_acquire)) {
         input_poll_window();
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<std::recursive_mutex> lk(g_mu);
+        struct PresentScope {
+            PresentScope() { tl_in_present_lock = true; }
+            ~PresentScope() { tl_in_present_lock = false; }
+        } present_scope;
         if (!g_shutting_down.load(std::memory_order_acquire)) {
             if (g_swap_chain != swap_chain) {
                 if (g_swap_chain) {
@@ -298,7 +303,7 @@ HRESULT STDMETHODCALLTYPE hook_resize_buffers(IDXGISwapChain* swap_chain, UINT b
                                               DXGI_FORMAT new_format, UINT swap_chain_flags)
 {
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<std::recursive_mutex> lk(g_mu);
         if (swap_chain == g_swap_chain) {
             release_rtv_locked();
         }
@@ -414,7 +419,7 @@ void overlay_shutdown()
         g_resize_target = nullptr;
     }
 
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::lock_guard<std::recursive_mutex> lk(g_mu);
     teardown_imgui_locked();
 }
 
@@ -464,8 +469,9 @@ bool overlay_wants_text_input()
 bool overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (!g_visible.load(std::memory_order_acquire)) return false;
+    if (tl_in_present_lock) return false;
 
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::lock_guard<std::recursive_mutex> lk(g_mu);
     if (!g_imgui_ready.load(std::memory_order_acquire) || !ImGui::GetCurrentContext()) {
         return false;
     }

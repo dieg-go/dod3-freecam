@@ -204,6 +204,71 @@ struct ReflectedOffsets {
     int pp_ovr_bloom_blur_kernel_off = -1;
     uint32_t pp_ovr_bloom_blur_kernel_mask = 0;
 
+    // UUberPostProcessEffect direct Color & Tone properties (used when bUseWorldSettings == false)
+    int color_eff_desaturation_off = -1;
+    int color_eff_colorize_off = -1;
+    int color_eff_highlights_off = -1;
+    int color_eff_midtones_off = -1;
+    int color_eff_shadows_off = -1;
+    int color_eff_tonemapper_scale_off = -1;
+    int color_eff_tonemapper_type_off = -1;
+    int color_eff_image_grain_off = -1;
+    int color_eff_enable_grain_off = -1;
+    uint32_t color_eff_enable_grain_mask = 0;
+
+    // UMaterialEffect::Material (for diagnostic logging of MODIFIEDPOST)
+    int mat_eff_material_off = -1;
+
+    // FLUTBlender field offsets
+    int lut_blender_textures_off = -1;
+    int lut_blender_weights_off = -1;
+
+    // PostProcessSettings Color, Tone & LUT fields & override bitmasks
+    int pp_enable_scene_effect_off = -1;
+    uint32_t pp_enable_scene_effect_mask = 0;
+    int pp_ovr_enable_scene_effect_off = -1;
+    uint32_t pp_ovr_enable_scene_effect_mask = 0;
+
+    int pp_scene_desaturation_off = -1;
+    int pp_ovr_scene_desaturation_off = -1;
+    uint32_t pp_ovr_scene_desaturation_mask = 0;
+
+    int pp_scene_colorize_off = -1;
+    int pp_ovr_scene_colorize_off = -1;
+    uint32_t pp_ovr_scene_colorize_mask = 0;
+
+    int pp_scene_highlights_off = -1;
+    int pp_ovr_scene_highlights_off = -1;
+    uint32_t pp_ovr_scene_highlights_mask = 0;
+
+    int pp_scene_midtones_off = -1;
+    int pp_ovr_scene_midtones_off = -1;
+    uint32_t pp_ovr_scene_midtones_mask = 0;
+
+    int pp_scene_shadows_off = -1;
+    int pp_ovr_scene_shadows_off = -1;
+    uint32_t pp_ovr_scene_shadows_mask = 0;
+
+    int pp_scene_tonemapper_scale_off = -1;
+    int pp_ovr_scene_tonemapper_scale_off = -1;
+    uint32_t pp_ovr_scene_tonemapper_scale_mask = 0;
+
+    int pp_scene_image_grain_off = -1;
+    int pp_ovr_scene_image_grain_off = -1;
+    uint32_t pp_ovr_scene_image_grain_mask = 0;
+
+    int pp_scene_interp_dur_off = -1;
+    int pp_ovr_scene_interp_dur_off = -1;
+    uint32_t pp_ovr_scene_interp_dur_mask = 0;
+
+    int pp_color_grading_lut_tex_off = -1;
+    int pp_ovr_color_grading_lut_tex_off = -1;
+    uint32_t pp_ovr_color_grading_lut_tex_mask = 0;
+
+    // Optional reflected FLUTBlender offsets (on PostProcessSettings or CurrentPostProcessVolumeInfo)
+    int pp_color_grading_lut_blender_off = -1;
+    int pp_info_lut_blender_off = -1;
+
     // Cached FName indices
     int32_t fname_update_camera = -1;
     int32_t fname_player_tick = -1;

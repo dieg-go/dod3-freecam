@@ -300,9 +300,46 @@ void run_reflection_discovery_impl()
         if (void* p = find_property_in_struct(cls_uber, "BlurBloomKernelSize"))
             g_offsets.bloom_eff_blur_kernel_off = get_prop_offset(p);
     }
+    if (void* cls_uber = find_class_by_name("UberPostProcessEffect")) {
+        if (void* p = find_property_in_struct(cls_uber, "SceneDesaturation"))
+            g_offsets.color_eff_desaturation_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "SceneColorize"))
+            g_offsets.color_eff_colorize_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "SceneHighLights"))
+            g_offsets.color_eff_highlights_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "SceneMidTones"))
+            g_offsets.color_eff_midtones_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "SceneShadows"))
+            g_offsets.color_eff_shadows_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "TonemapperScale"))
+            g_offsets.color_eff_tonemapper_scale_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "TonemapperType"))
+            g_offsets.color_eff_tonemapper_type_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "SceneImageGrainScale"))
+            g_offsets.color_eff_image_grain_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_uber, "bEnableImageGrain")) {
+            g_offsets.color_eff_enable_grain_off = get_prop_offset(p);
+            g_offsets.color_eff_enable_grain_mask = get_bool_bitmask(p);
+        }
+    }
+    if (void* cls_me = find_class_by_name("MaterialEffect")) {
+        if (void* p = find_property_in_struct(cls_me, "Material"))
+            g_offsets.mat_eff_material_off = get_prop_offset(p);
+    }
+    if (void* st_lb = find_struct_by_name("LUTBlender")) {
+        if (void* p = find_property_in_struct(st_lb, "LUTTextures"))
+            g_offsets.lut_blender_textures_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(st_lb, "LUTWeights"))
+            g_offsets.lut_blender_weights_off = get_prop_offset(p);
+    }
     if (void* st_ppi = find_struct_by_name("CurrentPostProcessVolumeInfo")) {
         if (void* p = find_property_in_struct(st_ppi, "LastSettings")) {
             g_offsets.pp_info_last_settings_off = get_prop_offset(p);
+        }
+        if (void* p = find_property_in_struct(st_ppi, "LUTBlender")) {
+            g_offsets.pp_info_lut_blender_off = get_prop_offset(p);
+        } else if (void* p2 = find_property_in_struct(st_ppi, "ColorGradingLUT")) {
+            g_offsets.pp_info_lut_blender_off = get_prop_offset(p2);
         }
     }
     if (void* st_pp = find_struct_by_name("PostProcessSettings")) {
@@ -384,6 +421,45 @@ void run_reflection_discovery_impl()
         get_off("DOF_BlurBloomKernelSize", g_offsets.pp_bloom_blur_kernel_off);
         get_bool("bOverride_DOF_BlurBloomKernelSize", g_offsets.pp_ovr_bloom_blur_kernel_off,
                  g_offsets.pp_ovr_bloom_blur_kernel_mask);
+
+        get_bool("bEnableSceneEffect", g_offsets.pp_enable_scene_effect_off, g_offsets.pp_enable_scene_effect_mask);
+        get_bool("bOverride_EnableSceneEffect", g_offsets.pp_ovr_enable_scene_effect_off,
+                 g_offsets.pp_ovr_enable_scene_effect_mask);
+
+        get_off("Scene_Desaturation", g_offsets.pp_scene_desaturation_off);
+        get_bool("bOverride_Scene_Desaturation", g_offsets.pp_ovr_scene_desaturation_off,
+                 g_offsets.pp_ovr_scene_desaturation_mask);
+
+        get_off("Scene_Colorize", g_offsets.pp_scene_colorize_off);
+        get_bool("bOverride_Scene_Colorize", g_offsets.pp_ovr_scene_colorize_off, g_offsets.pp_ovr_scene_colorize_mask);
+
+        get_off("Scene_HighLights", g_offsets.pp_scene_highlights_off);
+        get_bool("bOverride_Scene_HighLights", g_offsets.pp_ovr_scene_highlights_off,
+                 g_offsets.pp_ovr_scene_highlights_mask);
+
+        get_off("Scene_MidTones", g_offsets.pp_scene_midtones_off);
+        get_bool("bOverride_Scene_MidTones", g_offsets.pp_ovr_scene_midtones_off, g_offsets.pp_ovr_scene_midtones_mask);
+
+        get_off("Scene_Shadows", g_offsets.pp_scene_shadows_off);
+        get_bool("bOverride_Scene_Shadows", g_offsets.pp_ovr_scene_shadows_off, g_offsets.pp_ovr_scene_shadows_mask);
+
+        get_off("Scene_TonemapperScale", g_offsets.pp_scene_tonemapper_scale_off);
+        get_bool("bOverride_Scene_TonemapperScale", g_offsets.pp_ovr_scene_tonemapper_scale_off,
+                 g_offsets.pp_ovr_scene_tonemapper_scale_mask);
+
+        get_off("Scene_ImageGrainScale", g_offsets.pp_scene_image_grain_off);
+        get_bool("bOverride_Scene_ImageGrainScale", g_offsets.pp_ovr_scene_image_grain_off,
+                 g_offsets.pp_ovr_scene_image_grain_mask);
+
+        get_off("Scene_InterpolationDuration", g_offsets.pp_scene_interp_dur_off);
+        get_bool("bOverride_Scene_InterpolationDuration", g_offsets.pp_ovr_scene_interp_dur_off,
+                 g_offsets.pp_ovr_scene_interp_dur_mask);
+
+        get_off("ColorGrading_LookupTable", g_offsets.pp_color_grading_lut_tex_off);
+        get_bool("bOverride_ColorGrading_LookupTable", g_offsets.pp_ovr_color_grading_lut_tex_off,
+                 g_offsets.pp_ovr_color_grading_lut_tex_mask);
+
+        get_off("ColorGradingLUT", g_offsets.pp_color_grading_lut_blender_off);
     }
 
     // Resolve USqex03GameBGMManager::SetForcePauseAudio via exec thunk vtable call (FF 90 <disp32>)
@@ -473,6 +549,24 @@ void run_reflection_discovery_impl()
     log_printf("[ue3] BloomEffect: Scale=+0x%X Thresh=+0x%X Tint=+0x%X ScreenBlend=+0x%X Kernel=+0x%X",
                g_offsets.bloom_eff_scale_off, g_offsets.bloom_eff_threshold_off, g_offsets.bloom_eff_tint_off,
                g_offsets.bloom_eff_screen_blend_off, g_offsets.bloom_eff_blur_kernel_off);
+    log_printf("[ue3] Color/PP: bEnableScene=+0x%X(0x%X) bOvrScene=+0x%X(0x%X) Desat=+0x%X Colorize=+0x%X "
+               "Hi=+0x%X Mid=+0x%X Shad=+0x%X Tone=+0x%X Grain=+0x%X Interp=+0x%X LUTTex=+0x%X LUTBlendPP=+0x%X "
+               "LUTBlendInfo=+0x%X",
+               g_offsets.pp_enable_scene_effect_off, g_offsets.pp_enable_scene_effect_mask,
+               g_offsets.pp_ovr_enable_scene_effect_off, g_offsets.pp_ovr_enable_scene_effect_mask,
+               g_offsets.pp_scene_desaturation_off, g_offsets.pp_scene_colorize_off,
+               g_offsets.pp_scene_highlights_off, g_offsets.pp_scene_midtones_off, g_offsets.pp_scene_shadows_off,
+               g_offsets.pp_scene_tonemapper_scale_off, g_offsets.pp_scene_image_grain_off,
+               g_offsets.pp_scene_interp_dur_off, g_offsets.pp_color_grading_lut_tex_off,
+               g_offsets.pp_color_grading_lut_blender_off, g_offsets.pp_info_lut_blender_off);
+    log_printf("[ue3] ColorEffect: Desat=+0x%X Colorize=+0x%X Hi=+0x%X Mid=+0x%X Shad=+0x%X Tone=+0x%X(Type=+0x%X) "
+               "Grain=+0x%X bGrain=+0x%X(0x%X) | LUTBlender(Tex=+0x%X W=+0x%X) MatEff=+0x%X",
+               g_offsets.color_eff_desaturation_off, g_offsets.color_eff_colorize_off,
+               g_offsets.color_eff_highlights_off, g_offsets.color_eff_midtones_off, g_offsets.color_eff_shadows_off,
+               g_offsets.color_eff_tonemapper_scale_off, g_offsets.color_eff_tonemapper_type_off,
+               g_offsets.color_eff_image_grain_off, g_offsets.color_eff_enable_grain_off,
+               g_offsets.color_eff_enable_grain_mask, g_offsets.lut_blender_textures_off,
+               g_offsets.lut_blender_weights_off, g_offsets.mat_eff_material_off);
     log_printf("[ue3] FName indices: UpdateCamera=%d PlayerTick=%d GetFOVAngle=%d GetPlayerViewPoint=%d PostRender=%d",
                g_offsets.fname_update_camera, g_offsets.fname_player_tick, g_offsets.fname_get_fov_angle,
                g_offsets.fname_get_player_view_point, g_offsets.fname_post_render);

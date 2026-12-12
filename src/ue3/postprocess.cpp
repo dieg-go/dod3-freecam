@@ -1,5 +1,6 @@
 #include "ue3/postprocess.h"
 #include "ue3/bloom.h"
+#include "ue3/color.h"
 #include "ue3/dof.h"
 #include "ue3/reflect.h"
 #include "ue3/scanner.h"
@@ -139,6 +140,20 @@ void pp_write_color(uint8_t* base, int off, const float in_rgb[3], int max_sz)
     memcpy(base + off, bgra, 4);
 }
 
+void* pp_read_ptr(const uint8_t* base, int off, int max_sz)
+{
+    if (!base || off < 0 || (max_sz > 0 && off + static_cast<int>(sizeof(void*)) > max_sz)) return nullptr;
+    void* p = nullptr;
+    memcpy(&p, base + off, sizeof(p));
+    return p;
+}
+
+void pp_write_ptr(uint8_t* base, int off, void* val, int max_sz)
+{
+    if (!base || off < 0 || (max_sz > 0 && off + static_cast<int>(sizeof(void*)) > max_sz)) return;
+    memcpy(base + off, &val, sizeof(val));
+}
+
 uint8_t* pp_get_last_settings(void* local_player)
 {
     const auto& off = offsets();
@@ -164,11 +179,13 @@ void postprocess_pre_calc_scene_view(void* local_player, void* pawn, const FreeC
     const int pp_sz = globals().pp_settings_size;
     bool dof_wants_override = false;
     bool bloom_wants_override = false;
+    bool color_wants_override = false;
 
     dof_pre_calc_scene_view_step(local_player, pawn, pov, photomode_active, pp_buf, pp_sz, &dof_wants_override);
     bloom_pre_calc_scene_view_step(local_player, photomode_active, pp_buf, pp_sz, &bloom_wants_override);
+    color_pre_calc_scene_view_step(local_player, photomode_active, pp_buf, pp_sz, &color_wants_override);
 
-    if (dof_wants_override || bloom_wants_override) {
+    if (dof_wants_override || bloom_wants_override || color_wants_override) {
         if (pp_sz > 0 && pp_sz <= 1024) {
             call_override_pp_safe(local_player, pp_buf, 0.0f);
             g_lp_override_active = true;
@@ -177,6 +194,11 @@ void postprocess_pre_calc_scene_view(void* local_player, void* pawn, const FreeC
         call_clear_pp_safe(local_player, 0.0f);
         g_lp_override_active = false;
     }
+}
+
+void postprocess_post_calc_scene_view(void* local_player, void* scene_view, bool photomode_active)
+{
+    color_post_calc_scene_view_step(local_player, scene_view, photomode_active);
 }
 
 void postprocess_on_photomode_exit()
@@ -188,6 +210,7 @@ void postprocess_on_photomode_exit()
 
     dof_on_photomode_exit();
     bloom_on_photomode_exit();
+    color_on_photomode_exit();
 }
 
 }  // namespace dod3::ue3

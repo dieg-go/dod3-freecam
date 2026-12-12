@@ -4,6 +4,7 @@
 #include "log.h"
 #include "overlay.h"
 #include "ue3/bloom.h"
+#include "ue3/color.h"
 #include "ue3/dof.h"
 #include "ue3/face.h"
 #include "ue3/facefx_loader.h"
@@ -518,6 +519,190 @@ void draw_bloom_tab()
     ImGui::TextDisabled("Note: Requires Bloom enabled in game graphics settings.");
 }
 
+void draw_color_tab()
+{
+    const ColorUiStatus st = color_get_status();
+    if (!st.ready) {
+        ImGui::TextDisabled("Waiting for UE3 post-process reflection...");
+        return;
+    }
+
+    ColorParams p = color_get_params();
+    bool changed = false;
+
+    // 1. Mode selector
+    ImGui::TextUnformatted("Color & Tone Mode");
+    int mode = static_cast<int>(p.mode);
+    if (ImGui::RadioButton("Game Default##color", &mode, static_cast<int>(ColorMode::GameDefault))) changed = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Neutral / Raw##color", &mode, static_cast<int>(ColorMode::Neutral))) changed = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Custom##color", &mode, static_cast<int>(ColorMode::Custom))) changed = true;
+    if (changed) {
+        p.mode = static_cast<ColorMode>(mode);
+    }
+
+    ImGui::Separator();
+
+    // 2. Quick Presets & Actions
+    ImGui::TextUnformatted("Presets");
+    if (ImGui::Button("Neutral")) {
+        color_apply_preset(ColorPreset::Neutral);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Vivid")) {
+        color_apply_preset(ColorPreset::Vivid);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Warm")) {
+        color_apply_preset(ColorPreset::Warm);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cool")) {
+        color_apply_preset(ColorPreset::Cool);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Noir")) {
+        color_apply_preset(ColorPreset::Noir);
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("No LUT")) {
+        color_apply_preset(ColorPreset::NoLut);
+        return;
+    }
+
+    if (ImGui::Button("Sample Game Color")) {
+        color_request_sample_game();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##color")) {
+        color_reset();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 3. Game LUT Strength (active only in Custom mode)
+    const bool custom = (p.mode == ColorMode::Custom);
+    ImGui::BeginDisabled(!custom);
+
+    ImGui::TextUnformatted("Game LUT");
+    ImGui::BeginDisabled(!st.has_lut_blender && !st.has_lut_override);
+    float lut_pct = p.lut_strength * 100.0f;
+    if (ImGui::SliderFloat("Game LUT Strength", &lut_pct, 0.0f, 100.0f, "%.0f%%")) {
+        p.lut_strength = lut_pct * 0.01f;
+        changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0%##lut")) {
+        p.lut_strength = 0.0f;
+        changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("100%##lut")) {
+        p.lut_strength = 1.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    if (st.game_lut_active) {
+        ImGui::TextDisabled("Active LUT: %s (%s)", st.game_lut_name,
+                            st.has_lut_blender ? "Continuous Blend" : "Toggle Fallback");
+    } else {
+        ImGui::TextDisabled("Active LUT: None");
+    }
+
+    ImGui::Separator();
+
+    // 4. Tone & Film
+    ImGui::TextUnformatted("Tone & Film");
+    ImGui::BeginDisabled(!st.has_tonemapper_scale);
+    if (ImGui::SliderFloat("Exposure (Tonemapper)", &p.tonemapper_scale, 0.0f, 4.0f, "%.2f")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("1.0##tone")) {
+        p.tonemapper_scale = 1.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!st.has_desaturation);
+    if (ImGui::SliderFloat("Desaturation", &p.desaturation, -1.0f, 1.0f, "%.2f")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##desat")) {
+        p.desaturation = 0.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!st.has_image_grain);
+    if (ImGui::SliderFloat("Film Grain", &p.image_grain_scale, 0.0f, 1.0f, "%.2f")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##grain")) {
+        p.image_grain_scale = 0.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+
+    // 5. Color Grading (RGB balance)
+    ImGui::TextUnformatted("Color Grading");
+    ImGui::BeginDisabled(!st.has_colorize);
+    if (ImGui::ColorEdit3("Colorize", p.colorize, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float)) {
+        changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("1##colorize")) {
+        p.colorize[0] = p.colorize[1] = p.colorize[2] = 1.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!st.has_shadows);
+    if (ImGui::DragFloat3("Shadows", p.shadows, 0.005f, -0.5f, 0.5f, "%.3f")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##shadows")) {
+        p.shadows[0] = p.shadows[1] = p.shadows[2] = 0.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!st.has_midtones);
+    if (ImGui::DragFloat3("MidTones", p.midtones, 0.01f, 0.2f, 3.0f, "%.2f")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("1##midtones")) {
+        p.midtones[0] = p.midtones[1] = p.midtones[2] = 1.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!st.has_highlights);
+    if (ImGui::DragFloat3("HighLights", p.highlights, 0.01f, 0.2f, 3.0f, "%.2f")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("1##highlights")) {
+        p.highlights[0] = p.highlights[1] = p.highlights[2] = 1.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    ImGui::EndDisabled();
+
+    if (changed) {
+        color_set_params(p);
+    }
+
+    ImGui::Separator();
+    ImGui::TextDisabled("Game Color: %s | Desat %.2f | Tone %.2f | Grain %.2f",
+                        st.game_scene_effect_enabled ? "ON" : "OFF", st.game_desaturation, st.game_tonemapper_scale,
+                        st.game_image_grain);
+}
+
 void draw_face_editor_window()
 {
     if (!g_editor_open || !face_is_editor_enabled()) return;
@@ -770,6 +955,10 @@ void photomode_ui_draw()
             }
             if (ImGui::BeginTabItem("Bloom")) {
                 draw_bloom_tab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Color")) {
+                draw_color_tab();
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

@@ -150,6 +150,7 @@ void* __fastcall hook_calc_scene_view(void* local_player, void* view_family, flo
     void* view = g_orig_calc_scene_view(local_player, view_family, out_view_loc, out_view_rot, viewport, view_drawer);
     g_in_calc_scene_view = false;
     g_csv_override_active = false;
+    postprocess_post_calc_scene_view(local_player, view, override_now);
     return view;
 }
 

@@ -72,4 +72,9 @@ void color_post_calc_scene_view_step(void* local_player, void* scene_view, bool 
 // Called on Photo Mode exit or mod shutdown to restore the game's original Color & Tone settings.
 void color_on_photomode_exit();
 
+// Hooks UUberPostProcessEffect::CreateSceneProxy so Photo Mode color grading (incl. stage LUT strength)
+// is applied directly to each frame's FUberPostProcessSceneProxy.
+bool color_install_hooks();
+void color_remove_hooks();
+
 }  // namespace dod3::ue3

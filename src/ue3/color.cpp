@@ -3,6 +3,7 @@
 #include "ue3/reflect.h"
 #include "ue3/scanner.h"
 #include "log.h"
+#include <MinHook.h>
 #include <windows.h>
 #include <math.h>
 #include <stdint.h>
@@ -476,6 +477,283 @@ bool scale_lut_blender_weights_safe(uint8_t* addr, float strength)
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// FUberPostProcessSceneProxy override (same approach as dod3-recomp's Photo Mode PostFX).
+//
+// UUberPostProcessEffect::CreateSceneProxy builds a brand-new FUberPostProcessSceneProxy every
+// frame from the effect + WorldSettings (including a copy of the stage's FLUTBlender color grading
+// LUT). Editing that freshly created proxy affects the whole rendered frame, never touches persistent
+// UObjects, and needs no restore logic beyond forcing a LUT rebuild after the override ends.
+//
+// x64 layout verified from FUberPostProcessSceneProxy ctor (0x14059BD50) and Render (0x14059EBC0):
+// ---------------------------------------------------------------------------------------------
+constexpr int kProxyShadows = 0x7C;            // FVector (float[3])
+constexpr int kProxyHighLights = 0x88;         // FVector (float[3])
+constexpr int kProxyMidTones = 0x94;           // FVector (float[3])
+constexpr int kProxyDesaturation = 0xA0;       // float
+constexpr int kProxyColorize = 0xA4;           // FVector (float[3])
+constexpr int kProxyLutBlender = 0xC8;         // FLUTBlender ColorGradingLUT
+constexpr int kProxyLutTextures = 0xC8;        //   TArray<UTexture*> LUTTextures
+constexpr int kProxyLutWeights = 0xD8;         //   TArray<FLOAT> LUTWeights
+constexpr int kProxyLutChanged = 0xE8;         //   bHasChanged (bit 0)
+constexpr int kProxyTonemapperScale = 0xEC;    // float
+constexpr int kProxyImageGrainScale = 0xF0;    // float
+constexpr int kProxyUseColorGrading = 0x100;   // UBOOL
+constexpr int kProxyTonemapperType = 0x104;    // int32
+constexpr int kProxyEnableSceneEffect = 0x12C; // UBOOL
+
+using FnUberCreateSceneProxy = void*(__fastcall*)(void* effect, const void* world_settings);
+using FnLutBlenderPushLUT = void(__fastcall*)(void* lut_blender, void* texture, float weight);
+
+FnUberCreateSceneProxy g_orig_uber_create_scene_proxy = nullptr;
+bool g_proxy_hook_installed = false;
+std::atomic<bool> g_pm_active{ false };
+
+// Game-thread state for the proxy override
+bool g_proxy_last_override = false;
+int g_proxy_lut_dirty_frames = 0;
+bool g_proxy_logged = false;
+void* g_proxy_last_lut_tex = nullptr;
+int g_proxy_last_lut_count = -1;
+
+struct UberProxyInfo {
+    bool valid = false;
+    bool lut_ok = false;
+    int32_t lut_count = 0;
+    void* lut_tex[4] = {};
+    float lut_w[4] = {};
+    int32_t use_color_grading = 0;
+    int32_t tonemapper_type = 0;
+    int32_t enable_scene_effect = 0;
+    float shadows[3] = {};
+    float highlights[3] = {};
+    float midtones[3] = {};
+    float colorize[3] = {};
+    float desaturation = 0.0f;
+    float tonemapper_scale = 1.0f;
+    float image_grain = 0.0f;
+};
+
+float finite_or(float v, float fallback) { return isfinite(v) ? v : fallback; }
+
+void mark_proxy_lut_dirty(uint8_t* proxy)
+{
+    uint32_t flags = 0;
+    memcpy(&flags, proxy + kProxyLutChanged, sizeof(flags));
+    flags |= 1u;
+    memcpy(proxy + kProxyLutChanged, &flags, sizeof(flags));
+}
+
+bool apply_uber_proxy_safe(uint8_t* proxy, const ColorParams& p, bool do_override, bool force_dirty,
+                           UberProxyInfo* info)
+{
+    __try {
+        UberProxyInfo gi{};
+        memcpy(gi.shadows, proxy + kProxyShadows, 12);
+        memcpy(gi.highlights, proxy + kProxyHighLights, 12);
+        memcpy(gi.midtones, proxy + kProxyMidTones, 12);
+        memcpy(gi.colorize, proxy + kProxyColorize, 12);
+        memcpy(&gi.desaturation, proxy + kProxyDesaturation, 4);
+        memcpy(&gi.tonemapper_scale, proxy + kProxyTonemapperScale, 4);
+        memcpy(&gi.image_grain, proxy + kProxyImageGrainScale, 4);
+        memcpy(&gi.use_color_grading, proxy + kProxyUseColorGrading, 4);
+        memcpy(&gi.tonemapper_type, proxy + kProxyTonemapperType, 4);
+        memcpy(&gi.enable_scene_effect, proxy + kProxyEnableSceneEffect, 4);
+
+        ue3::TArray<void*> tex{};
+        ue3::TArray<float> w{};
+        memcpy(&tex, proxy + kProxyLutTextures, sizeof(tex));
+        memcpy(&w, proxy + kProxyLutWeights, sizeof(w));
+        gi.lut_ok = tex.Count >= 0 && tex.Count <= 16 && w.Count == tex.Count && tex.Max >= tex.Count &&
+                    w.Max >= w.Count && (tex.Count == 0 || (ue3::ptr_plausible(tex.Data) && ue3::ptr_plausible(w.Data)));
+        if (gi.lut_ok) {
+            gi.lut_count = tex.Count;
+            for (int32_t i = 0; i < tex.Count && i < 4; i++) {
+                gi.lut_tex[i] = tex.Data[i];
+                gi.lut_w[i] = w.Data[i];
+            }
+        }
+        gi.valid = true;
+        if (info) *info = gi;
+
+        if (do_override) {
+            const float gs = ue3::pp_clampf(p.lut_strength, 0.0f, 1.0f);
+            const bool game_scene_on = gi.enable_scene_effect != 0;
+            const float exposure = ue3::pp_clampf(p.tonemapper_scale, 0.0f, 4.0f);
+            const bool tonemapper_off = (gi.tonemapper_type == 0);
+
+            float sh[3], hl[3], mt[3], col[3];
+            for (int i = 0; i < 3; i++) {
+                const float g_sh = game_scene_on ? finite_or(gi.shadows[i], 0.0f) : 0.0f;
+                const float g_hl = game_scene_on ? ue3::pp_clampf(finite_or(gi.highlights[i], 1.0f), 0.05f, 8.0f) : 1.0f;
+                const float g_mt = game_scene_on ? ue3::pp_clampf(finite_or(gi.midtones[i], 1.0f), 0.05f, 8.0f) : 1.0f;
+                const float g_col = game_scene_on ? ue3::pp_clampf(finite_or(gi.colorize[i], 1.0f), 0.05f, 4.0f) : 1.0f;
+
+                const float base_sh = g_sh * gs;
+                const float base_hl = 1.0f + (g_hl - 1.0f) * gs;
+                const float base_mt = 1.0f + (g_mt - 1.0f) * gs;
+                const float base_col = 1.0f + (g_col - 1.0f) * gs;
+
+                sh[i] = ue3::pp_clampf(base_sh + p.shadows[i], -0.5f, 0.5f);
+                hl[i] = ue3::pp_clampf(base_hl * p.highlights[i], 0.05f, 8.0f);  // shader divides by HighLights
+                mt[i] = ue3::pp_clampf(base_mt * p.midtones[i], 0.05f, 8.0f);
+                col[i] = ue3::pp_clampf(base_col * p.colorize[i] * (tonemapper_off ? exposure : 1.0f), 0.0f, 8.0f);
+            }
+            const float g_desat = game_scene_on ? ue3::pp_clampf(finite_or(gi.desaturation, 0.0f), -1.0f, 1.0f) : 0.0f;
+            const float base_desat = g_desat * gs;
+            const float desat = ue3::pp_clampf(1.0f - (1.0f - base_desat) * (1.0f - p.desaturation), -1.0f, 1.0f);
+
+            const int32_t one = 1;
+            memcpy(proxy + kProxyEnableSceneEffect, &one, 4);
+            memcpy(proxy + kProxyShadows, sh, 12);
+            memcpy(proxy + kProxyHighLights, hl, 12);
+            memcpy(proxy + kProxyMidTones, mt, 12);
+            memcpy(proxy + kProxyColorize, col, 12);
+            memcpy(proxy + kProxyDesaturation, &desat, 4);
+            if (!tonemapper_off) {
+                const float tms = finite_or(gi.tonemapper_scale, 1.0f) * exposure;
+                memcpy(proxy + kProxyTonemapperScale, &tms, 4);
+            }
+            const float grain = ue3::pp_clampf(p.image_grain_scale, 0.0f, 1.0f);
+            memcpy(proxy + kProxyImageGrainScale, &grain, 4);
+
+            // Blend the neutral identity LUT (NULL texture) over the stage LUT(s). FLUTBlender::PushLUT
+            // asserts !IsLUTEmpty(), so only push when the proxy actually carries a LUT.
+            auto push = reinterpret_cast<FnLutBlenderPushLUT>(ue3::globals().lut_blender_push_lut_addr);
+            if (push && gs < 0.999f && gi.lut_ok && gi.lut_count > 0) {
+                const float neutral_w = (gs <= 0.001f) ? 1.0f : (1.0f - gs);
+                push(proxy + kProxyLutBlender, nullptr, neutral_w);
+            }
+            mark_proxy_lut_dirty(proxy);
+        } else if (force_dirty) {
+            mark_proxy_lut_dirty(proxy);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void log_uber_proxy_info(const UberProxyInfo& gi)
+{
+    char names[4][64] = {};
+    for (int i = 0; i < 4; i++) {
+        if (i >= gi.lut_count) break;
+        if (!gi.lut_tex[i]) {
+            snprintf(names[i], sizeof(names[i]), "<neutral>");
+        } else if (!ue3::get_obj_name(gi.lut_tex[i], names[i], sizeof(names[i]))) {
+            snprintf(names[i], sizeof(names[i]), "%p", gi.lut_tex[i]);
+        }
+    }
+    log_printf("[ue3/color] UberProxy: LUT ok=%d count=%d [%s %.3f] [%s %.3f] [%s %.3f] | useCG=%d tmType=%d "
+               "sceneFx=%d tms=%.3f grain=%.3f desat=%.3f",
+               gi.lut_ok ? 1 : 0, gi.lut_count, names[0], (double)gi.lut_w[0], names[1], (double)gi.lut_w[1], names[2],
+               (double)gi.lut_w[2], gi.use_color_grading, gi.tonemapper_type, gi.enable_scene_effect,
+               (double)gi.tonemapper_scale, (double)gi.image_grain, (double)gi.desaturation);
+    log_printf("[ue3/color] UberProxy: Shadows=(%.3f,%.3f,%.3f) HighLights=(%.3f,%.3f,%.3f) "
+               "MidTones=(%.3f,%.3f,%.3f) Colorize=(%.3f,%.3f,%.3f)",
+               (double)gi.shadows[0], (double)gi.shadows[1], (double)gi.shadows[2], (double)gi.highlights[0],
+               (double)gi.highlights[1], (double)gi.highlights[2], (double)gi.midtones[0], (double)gi.midtones[1],
+               (double)gi.midtones[2], (double)gi.colorize[0], (double)gi.colorize[1], (double)gi.colorize[2]);
+}
+
+void on_uber_proxy_created(void* proxy)
+{
+    ColorParams params{};
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        params = g_params;
+    }
+    const bool pm_active = g_pm_active.load(std::memory_order_relaxed);
+    const bool want = pm_active && params.mode != ColorMode::GameDefault;
+    const ColorParams effective = (params.mode == ColorMode::Neutral) ? make_neutral_params() : params;
+
+    if (want) {
+        g_proxy_last_override = true;
+    } else if (g_proxy_last_override) {
+        g_proxy_last_override = false;
+        g_proxy_lut_dirty_frames = 8;  // force the game's own LUT to be re-resolved after we stop overriding
+    }
+    const bool force_dirty = !want && g_proxy_lut_dirty_frames > 0;
+    if (force_dirty) g_proxy_lut_dirty_frames--;
+
+    UberProxyInfo gi{};
+    if (!apply_uber_proxy_safe(static_cast<uint8_t*>(proxy), effective, want, force_dirty, &gi) || !gi.valid) {
+        return;
+    }
+
+    if (pm_active && !g_proxy_logged) {
+        g_proxy_logged = true;
+        log_uber_proxy_info(gi);
+    }
+
+    // Publish live game values and active stage LUT for the UI readout.
+    void* first_lut = nullptr;
+    for (int i = 0; i < gi.lut_count && i < 4; i++) {
+        if (gi.lut_tex[i]) {
+            first_lut = gi.lut_tex[i];
+            break;
+        }
+    }
+    char name[64] = {};
+    const bool lut_changed = (first_lut != g_proxy_last_lut_tex || gi.lut_count != g_proxy_last_lut_count);
+    if (lut_changed) {
+        g_proxy_last_lut_tex = first_lut;
+        g_proxy_last_lut_count = gi.lut_count;
+        if (first_lut && !ue3::get_obj_name(first_lut, name, sizeof(name))) {
+            snprintf(name, sizeof(name), "UE3 LUT");
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_status.game_scene_effect_enabled = (gi.enable_scene_effect != 0);
+    g_status.game_desaturation = finite_or(gi.desaturation, 0.0f);
+    g_status.game_tonemapper_scale = finite_or(gi.tonemapper_scale, 1.0f);
+    g_status.game_image_grain = finite_or(gi.image_grain, 0.0f);
+    if (lut_changed) {
+        g_status.game_lut_active = (first_lut != nullptr);
+        snprintf(g_status.game_lut_name, sizeof(g_status.game_lut_name), "%s", first_lut ? name : "");
+    }
+}
+
+void* __fastcall hook_uber_create_scene_proxy(void* effect, const void* world_settings)
+{
+    void* proxy = g_orig_uber_create_scene_proxy(effect, world_settings);
+    if (proxy && g_proxy_hook_installed) {
+        on_uber_proxy_created(proxy);
+    }
+    return proxy;
+}
+
+// Pre-CalcSceneView step used when the proxy hook is active: publishes UI status and services the
+// one-shot Sample / No LUT requests. All actual color work happens in hook_uber_create_scene_proxy.
+void color_proxy_pre_step(void* local_player)
+{
+    clear_override_now(local_player);
+
+    const bool req_sample = g_req_sample_game.exchange(false, std::memory_order_acq_rel);
+    const bool req_no_lut = g_req_sample_no_lut.exchange(false, std::memory_order_acq_rel);
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (req_sample || req_no_lut) {
+        // Adjustments are relative to the game's own grade, so "game look" == identity adjustments.
+        ColorParams sampled = make_neutral_params();
+        sampled.mode = ColorMode::Custom;
+        sampled.lut_strength = req_no_lut ? 0.0f : 1.0f;
+        g_params = clamp_params(sampled);
+    }
+    g_status.ready = true;
+    g_status.has_desaturation = true;
+    g_status.has_colorize = true;
+    g_status.has_highlights = true;
+    g_status.has_midtones = true;
+    g_status.has_shadows = true;
+    g_status.has_tonemapper_scale = true;
+    g_status.has_image_grain = true;
+    g_status.has_lut_override = false;
+    g_status.has_lut_blender = (ue3::globals().lut_blender_push_lut_addr != nullptr);
+}
+
 }  // namespace
 
 ColorParams color_get_params()
@@ -581,6 +859,12 @@ void color_pre_calc_scene_view_step(void* local_player, bool photomode_active, u
     if (out_wants_override) *out_wants_override = false;
     if (is_valid_uobject(local_player)) {
         g_last_local_player = local_player;
+    }
+    g_pm_active.store(photomode_active, std::memory_order_relaxed);
+
+    if (g_proxy_hook_installed) {
+        color_proxy_pre_step(local_player);
+        return;
     }
 
     const bool ready = is_color_reflection_ready();
@@ -778,6 +1062,7 @@ void color_pre_calc_scene_view_step(void* local_player, bool photomode_active, u
 void color_post_calc_scene_view_step(void* local_player, void* scene_view, bool photomode_active)
 {
     (void)local_player;
+    if (g_proxy_hook_installed) return;
     if (!photomode_active || !ptr_plausible(scene_view) || !is_color_reflection_ready()) return;
 
     auto* sv_bytes = reinterpret_cast<uint8_t*>(scene_view);
@@ -850,10 +1135,42 @@ void color_post_calc_scene_view_step(void* local_player, void* scene_view, bool 
 
 void color_on_photomode_exit()
 {
+    g_pm_active.store(false, std::memory_order_relaxed);
+    g_proxy_logged = false;
+    if (g_proxy_last_override) {
+        g_proxy_last_override = false;
+        g_proxy_lut_dirty_frames = 8;
+    }
     clear_override_now(g_last_local_player);
     g_logged_effects = false;
     g_last_detected_lut_tex = nullptr;
     color_reset();
+}
+
+bool color_install_hooks()
+{
+    void* addr = globals().uber_create_scene_proxy_addr;
+    if (!addr) {
+        log_printf("[ue3/color] UberPostProcess proxy hook unavailable (falling back to PostProcessSettings path)");
+        return false;
+    }
+    if (MH_CreateHook(addr, reinterpret_cast<void*>(&hook_uber_create_scene_proxy),
+                      reinterpret_cast<void**>(&g_orig_uber_create_scene_proxy)) != MH_OK ||
+        MH_EnableHook(addr) != MH_OK) {
+        log_printf("[ue3/color] Failed to hook UUberPostProcessEffect::CreateSceneProxy at %p", addr);
+        return false;
+    }
+    g_proxy_hook_installed = true;
+    log_printf("[ue3/color] Hooked UUberPostProcessEffect::CreateSceneProxy (PushLUT=%p)",
+               globals().lut_blender_push_lut_addr);
+    return true;
+}
+
+void color_remove_hooks()
+{
+    if (!g_proxy_hook_installed) return;
+    g_proxy_hook_installed = false;
+    if (void* addr = globals().uber_create_scene_proxy_addr) MH_DisableHook(addr);
 }
 
 }  // namespace ue3

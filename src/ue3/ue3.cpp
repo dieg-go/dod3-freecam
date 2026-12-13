@@ -1,5 +1,6 @@
 #include "ue3.h"
 #include "ue3/camera.h"
+#include "ue3/color.h"
 #include "ue3/face.h"
 #include "ue3/hud.h"
 #include "ue3/postprocess.h"
@@ -20,6 +21,7 @@ bool ue3_init(PovCallback pov_cb, HudHiddenCallback hud_cb)
     ue3::time_install_hooks();
     ue3::face_install_hooks();
     ue3::camera_install_calc_scene_view_hook();
+    ue3::color_install_hooks();
 
     return true;
 }
@@ -27,6 +29,7 @@ bool ue3_init(PovCallback pov_cb, HudHiddenCallback hud_cb)
 void ue3_shutdown()
 {
     ue3::postprocess_on_photomode_exit();
+    ue3::color_remove_hooks();
     ue3::face_remove_hooks();
     ue3::hud_restore();
     ue3::time_set_world_frozen(false, nullptr);

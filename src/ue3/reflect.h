@@ -57,6 +57,11 @@ struct EngineGlobals {
     int lp_override_pp_vtoff = -1;
     int lp_clear_pp_vtoff = -1;
     int pp_settings_size = 0;
+
+    // UUberPostProcessEffect::CreateSceneProxy (returns a fresh FUberPostProcessSceneProxy every frame)
+    // and FLUTBlender::PushLUT (blends neutral identity LUT over the stage's color grading LUT).
+    void* uber_create_scene_proxy_addr = nullptr;
+    void* lut_blender_push_lut_addr = nullptr;
 };
 
 struct ReflectedOffsets {

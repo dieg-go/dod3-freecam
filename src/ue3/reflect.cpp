@@ -30,6 +30,44 @@ int g_reflect_attempts = 0;
 std::atomic<bool> g_reflection_ready{ false };
 std::atomic<bool> g_reflection_failed{ false };
 
+bool code_contains(const uint8_t* code, size_t len, const uint8_t* pat, size_t pat_len)
+{
+    if (!code || len < pat_len) return false;
+    for (size_t i = 0; i + pat_len <= len; i++) {
+        if (memcmp(code + i, pat, pat_len) == 0) return true;
+    }
+    return false;
+}
+
+// Visits every occurrence of `needle` in .rdata and every RIP-relative LEA in .text that references it,
+// returning the start of the first containing function accepted by `pred(fn_start, fn_len)`.
+template <typename Pred>
+void* find_function_by_string_xrefs(const void* needle, size_t len, Pred pred)
+{
+    const SectionView& rd = sec_rdata();
+    const SectionView& tx = sec_text();
+    if (!rd.start || !tx.start || len == 0 || rd.size < len || tx.size < 7) return nullptr;
+    const uint8_t first = *reinterpret_cast<const uint8_t*>(needle);
+    for (size_t si = 0; si + len <= rd.size; si++) {
+        if (rd.start[si] != first || memcmp(rd.start + si, needle, len) != 0) continue;
+        const uint8_t* target = rd.start + si;
+        for (size_t i = 0; i + 7 <= tx.size; i++) {
+            const uint8_t* p = tx.start + i;
+            if ((p[0] != 0x48 && p[0] != 0x4C) || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
+            int32_t disp = 0;
+            memcpy(&disp, p + 3, 4);
+            if (p + 7 + disp != target) continue;
+            DWORD64 ib = 0;
+            PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(p), &ib, nullptr);
+            if (!rf || rf->EndAddress <= rf->BeginAddress) continue;
+            const auto* fn = reinterpret_cast<const uint8_t*>(ib + rf->BeginAddress);
+            const size_t fn_len = static_cast<size_t>(rf->EndAddress - rf->BeginAddress);
+            if (pred(fn, fn_len)) return const_cast<uint8_t*>(fn);
+        }
+    }
+    return nullptr;
+}
+
 bool detect_fname_offset()
 {
     if (g_fname_str_offset >= 0) return true;
@@ -679,6 +717,45 @@ bool locate_engine_globals()
                    (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.calc_scene_view_addr) - img_base));
     } else {
         log_printf("[ue3] Warning: Failed to locate ULocalPlayer::CalcSceneView (will fallback to ProcessEvent)");
+    }
+
+    // 7b. UUberPostProcessEffect::CreateSceneProxy: references L"TonemapperType"
+    //     and allocates sizeof(FUberPostProcessSceneProxy) == 0x138 with 8-byte alignment.
+    {
+        const wchar_t* s = L"TonemapperType";
+        g_globals.uber_create_scene_proxy_addr = find_function_by_string_xrefs(
+            s, (wcslen(s) + 1) * sizeof(wchar_t), [](const uint8_t* fn, size_t len) {
+                if (len > 0x400) return false;
+                static const uint8_t kAllocSize[] = { 0xBA, 0x38, 0x01, 0x00, 0x00 };        // mov edx, 138h
+                static const uint8_t kAllocAlign[] = { 0x41, 0xB8, 0x08, 0x00, 0x00, 0x00 }; // mov r8d, 8
+                return code_contains(fn, len, kAllocSize, sizeof(kAllocSize)) &&
+                       code_contains(fn, len, kAllocAlign, sizeof(kAllocAlign));
+            });
+        if (g_globals.uber_create_scene_proxy_addr) {
+            log_printf("[ue3] UberCreateSceneProxy = %p (RVA 0x%llX)", g_globals.uber_create_scene_proxy_addr,
+                       (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.uber_create_scene_proxy_addr) -
+                                            img_base));
+        } else {
+            log_printf("[ue3] Warning: Failed to locate UUberPostProcessEffect::CreateSceneProxy");
+        }
+    }
+
+    // 7c. FLUTBlender::PushLUT(UTexture* Texture, FLOAT Weight): asserts "Weight >= 0 && Weight <= 1.0f"
+    //     and saves the float weight (xmm2) into xmm6 in its prologue.
+    {
+        const char* s = "Weight >= 0 && Weight <= 1.0f";
+        g_globals.lut_blender_push_lut_addr =
+            find_function_by_string_xrefs(s, strlen(s) + 1, [](const uint8_t* fn, size_t len) {
+                static const uint8_t kSaveWeight[] = { 0x0F, 0x28, 0xF2 };  // movaps xmm6, xmm2
+                return code_contains(fn, len < 0x40 ? len : 0x40, kSaveWeight, sizeof(kSaveWeight));
+            });
+        if (g_globals.lut_blender_push_lut_addr) {
+            log_printf("[ue3] LUTBlender::PushLUT  = %p (RVA 0x%llX)", g_globals.lut_blender_push_lut_addr,
+                       (unsigned long long)(reinterpret_cast<uintptr_t>(g_globals.lut_blender_push_lut_addr) -
+                                            img_base));
+        } else {
+            log_printf("[ue3] Warning: Failed to locate FLUTBlender::PushLUT");
+        }
     }
 
     // 8. USqex03GameBGMManagerexecSetForcePauseAudio (for pausing audio/rhythm in sync during World Freeze)

@@ -287,6 +287,46 @@ void draw_face_tab()
     if (ImGui::SliderFloat(gy_lbl, &p.gaze_y, -1.0f, 1.0f, "%.2f")) changed = true;
     ImGui::EndDisabled();
 
+    ImGui::Separator();
+
+    // 5. Head Rotation & Tilt
+    ImGui::TextUnformatted("Head Rotation & Tilt");
+    ImGui::BeginDisabled(!st.has_head);
+    if (ImGui::Checkbox("Head Look at Camera", &p.head_look_at_camera)) changed = true;
+
+    const char* hyaw_lbl = p.head_look_at_camera ? "Yaw Offset" : "Yaw (Turn)";
+    const char* hpitch_lbl = p.head_look_at_camera ? "Pitch Offset" : "Pitch (Nod)";
+
+    if (ImGui::SliderFloat(hyaw_lbl, &p.head_yaw, -80.0f, 80.0f, "%.1f deg")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##head_yaw")) {
+        p.head_yaw = 0.0f;
+        changed = true;
+    }
+
+    if (ImGui::SliderFloat(hpitch_lbl, &p.head_pitch, -55.0f, 55.0f, "%.1f deg")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##head_pitch")) {
+        p.head_pitch = 0.0f;
+        changed = true;
+    }
+
+    if (ImGui::SliderFloat("Roll (Tilt)", &p.head_roll, -45.0f, 45.0f, "%.1f deg")) changed = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##head_roll")) {
+        p.head_roll = 0.0f;
+        changed = true;
+    }
+
+    if (ImGui::Button("Reset Head")) {
+        p.head_look_at_camera = false;
+        p.head_yaw = 0.0f;
+        p.head_pitch = 0.0f;
+        p.head_roll = 0.0f;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
     if (changed) {
         face_set_params(p);
     }

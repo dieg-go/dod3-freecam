@@ -71,6 +71,7 @@ namespace ue3 {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kRadToDeg = 180.0f / kPi;
 
 // Verified UE3 runtime struct layouts in Sqex03Game.exe (Win64)
@@ -140,6 +141,40 @@ void qpow_wxyz(const float q[4], float t, float out[4])
     out[1] = q[1] * s;
     out[2] = q[2] * s;
     out[3] = q[3] * s;
+}
+
+// Rotate vector v by unit quaternion q (w, x, y, z): q * (0, v) * q^-1
+Vec3 qrot_wxyz(const float q[4], const Vec3& v)
+{
+    const float w = q[0], qx = q[1], qy = q[2], qz = q[3];
+    const float tx = 2.0f * (qy * v.z - qz * v.y);
+    const float ty = 2.0f * (qz * v.x - qx * v.z);
+    const float tz = 2.0f * (qx * v.y - qy * v.x);
+    return {
+        v.x + w * tx + (qy * tz - qz * ty),
+        v.y + w * ty + (qz * tx - qx * tz),
+        v.z + w * tz + (qx * ty - qy * tx),
+    };
+}
+
+// Build additive local-space HEAD rotation quaternion (w, x, y, z) in UE3 HEAD axes:
+//   +X = char left, +Y = char down (-Y = char up), +Z = char forward.
+// Intrinsic Yaw (Y) -> Pitch (X) -> Roll (Z):
+//   yaw > 0: turn char left, pitch > 0: nod up, roll > 0: tilt toward char left.
+void build_head_delta_quat_wxyz(float yaw_deg, float pitch_deg, float roll_deg, float out_q[4])
+{
+    const float hy = yaw_deg * kDegToRad * 0.5f;
+    const float hp = pitch_deg * kDegToRad * 0.5f;
+    const float hr = roll_deg * kDegToRad * 0.5f;
+
+    const float q_yaw[4]   = { cosf(hy), 0.0f, sinf(hy), 0.0f };
+    const float q_pitch[4] = { cosf(hp), sinf(hp), 0.0f, 0.0f };
+    const float q_roll[4]  = { cosf(hr), 0.0f, 0.0f, sinf(hr) };
+
+    float q_pr[4] = {};
+    qmul_wxyz(q_pitch, q_roll, q_pr);
+    qmul_wxyz(q_yaw, q_pr, out_q);
+    qnormalize_wxyz(out_q);
 }
 
 // ============================================================================
@@ -449,8 +484,13 @@ struct ActivePoseEntry {
 
 struct EvalFaceState {
     bool active = false;
+    bool face_active = false;
+    bool head_active = false;
     bool two_eyes = false;
     float eyes_close = 0.0f;
+    float head_yaw_deg = 0.0f;
+    float head_pitch_deg = 0.0f;
+    float head_roll_deg = 0.0f;
     int pose_count = 0;
     ActivePoseEntry poses[kMaxActivePoses] = {};
 };
@@ -468,6 +508,10 @@ bool g_was_active = false;
 float g_look_yaw = 0.0f;
 float g_look_pitch = 0.0f;
 bool g_look_valid = false;
+float g_head_look_yaw = 0.0f;
+float g_head_look_pitch = 0.0f;
+bool g_head_look_valid = false;
+float g_head_applied_q[4] = { 1.0f, 0.0f, 0.0f, 0.0f };  // Last q_delta written to HEAD atom (w, x, y, z)
 
 // ============================================================================
 // Hooks: UAnimTree::GetBoneAtoms & UAnimTree::GetActiveMorphs
@@ -489,9 +533,59 @@ constexpr int kMaxMorphHookSlots = 4;
 void* g_morph_hook_targets[kMaxMorphHookSlots] = {};
 FnGetActiveMorphs g_morph_hook_origs[kMaxMorphHookSlots] = {};
 
+void reset_head_applied_quat()
+{
+    g_head_applied_q[0] = 1.0f;
+    g_head_applied_q[1] = g_head_applied_q[2] = g_head_applied_q[3] = 0.0f;
+}
+
+void apply_head_rotation(TArray<FBoneAtom>* atoms)
+{
+    const int idx = g_rig.head_bone_idx;
+    if (!g_eval.head_active || idx < 0 || idx >= atoms->Count) {
+        reset_head_applied_quat();
+        return;
+    }
+
+    float q_delta[4] = {};
+    build_head_delta_quat_wxyz(g_eval.head_yaw_deg, g_eval.head_pitch_deg, g_eval.head_roll_deg, q_delta);
+
+    FBoneAtom& atom = atoms->Data[idx];
+    // FBoneAtom::rot is UE3 FQuat (x, y, z, w) -> convert to (w, x, y, z)
+    float q_anim[4] = { atom.rot[3], atom.rot[0], atom.rot[1], atom.rot[2] };
+    qnormalize_wxyz(q_anim);
+
+    // Row-vector UE3 convention: M(q_anim * q_delta) = M(q_delta) * M(q_anim),
+    // applying q_delta in HEAD's own local axes before transforming into NECK space.
+    float q_final[4] = {};
+    qmul_wxyz(q_anim, q_delta, q_final);
+    qnormalize_wxyz(q_final);
+
+    const float dot = q_final[0] * q_anim[0] + q_final[1] * q_anim[1] +
+                      q_final[2] * q_anim[2] + q_final[3] * q_anim[3];
+    if (dot < 0.0f) {
+        q_final[0] = -q_final[0];
+        q_final[1] = -q_final[1];
+        q_final[2] = -q_final[2];
+        q_final[3] = -q_final[3];
+    }
+
+    atom.rot[0] = q_final[1];
+    atom.rot[1] = q_final[2];
+    atom.rot[2] = q_final[3];
+    atom.rot[3] = q_final[0];
+
+    memcpy(g_head_applied_q, q_delta, sizeof(g_head_applied_q));
+}
+
 void apply_facial_bones(TArray<FBoneAtom>* atoms)
 {
     if (!g_eval.active || !atoms || !ptr_plausible(atoms->Data) || atoms->Count <= 0) return;
+
+    // Apply additive HEAD rotation & tilt (independent of facial expression overrides)
+    apply_head_rotation(atoms);
+
+    if (!g_eval.face_active) return;
 
     float dp_accum[facefx::FB_Count][3] = {};
     float dq_accum[facefx::FB_Count][4];
@@ -584,7 +678,7 @@ bool ensure_morph_capacity(TArray<FActiveMorph>* arr, int32_t needed)
 
 void apply_facial_morphs(TArray<FActiveMorph>* out_morphs)
 {
-    if (!g_eval.active || !out_morphs || g_rig.wink_target_count <= 0) return;
+    if (!g_eval.face_active || !out_morphs || g_rig.wink_target_count <= 0) return;
 
     const float want = clampf(g_eval.eyes_close, 0.0f, 1.0f);
 
@@ -617,8 +711,12 @@ void __fastcall hook_get_bone_atoms(void* anim_node, TArray<FBoneAtom>* atoms, v
                                     void* out_root_motion, void* b_has_root_motion, void* out_curve)
 {
     g_bone_hook_origs[Slot](anim_node, atoms, required_bones, out_root_motion, b_has_root_motion, out_curve);
-    if (g_eval.active && anim_node && anim_node == g_rig.anim_tree) {
-        apply_facial_bones(atoms);
+    if (anim_node && anim_node == g_rig.anim_tree) {
+        if (g_eval.active) {
+            apply_facial_bones(atoms);
+        } else {
+            reset_head_applied_quat();
+        }
     }
 }
 
@@ -670,7 +768,7 @@ void ensure_bone_atoms_hooked(void* anim_tree)
 void __fastcall hook_animtree_get_active_morphs(void* anim_tree, TArray<FActiveMorph>* out_morphs)
 {
     g_orig_animtree_get_active_morphs(anim_tree, out_morphs);
-    if (g_eval.active && anim_tree && anim_tree == g_rig.anim_tree) {
+    if (g_eval.face_active && anim_tree && anim_tree == g_rig.anim_tree) {
         apply_facial_morphs(out_morphs);
     }
 }
@@ -679,7 +777,7 @@ template <int Slot>
 void __fastcall hook_morph_node_get_active_morphs(void* morph_node, TArray<FActiveMorph>* out_morphs)
 {
     g_morph_hook_origs[Slot](morph_node, out_morphs);
-    if (g_eval.active && morph_node && morph_node == g_rig.root_morph_node) {
+    if (g_eval.face_active && morph_node && morph_node == g_rig.root_morph_node) {
         apply_facial_morphs(out_morphs);
     }
 }
@@ -995,6 +1093,63 @@ bool compute_eyes_look_at_camera(void* mesh_comp, const float cam_loc[3], float&
     return true;
 }
 
+bool compute_head_look_at_camera(void* mesh_comp, const float cam_loc[3], float& out_yaw_deg, float& out_pitch_deg)
+{
+    if (!cam_loc || g_rig.head_bone_idx < 0) return false;
+
+    FMatrix head_m{};
+    if (!safe_get_bone_matrix(mesh_comp, g_rig.head_bone_idx, head_m)) return false;
+
+    auto vlen = [](float x, float y, float z) { return sqrtf(x * x + y * y + z * z); };
+    const float sx = vlen(head_m.M[0][0], head_m.M[0][1], head_m.M[0][2]);
+    const float sy = vlen(head_m.M[1][0], head_m.M[1][1], head_m.M[1][2]);
+    const float sz = vlen(head_m.M[2][0], head_m.M[2][1], head_m.M[2][2]);
+    if (sx < 1e-4f || sy < 1e-4f || sz < 1e-4f) return false;
+
+    const float hx[3] = { head_m.M[0][0] / sx, head_m.M[0][1] / sx, head_m.M[0][2] / sx };
+    const float hy[3] = { head_m.M[1][0] / sy, head_m.M[1][1] / sy, head_m.M[1][2] / sy };
+    const float hz[3] = { head_m.M[2][0] / sz, head_m.M[2][1] / sz, head_m.M[2][2] / sz };
+
+    const float dx = cam_loc[0] - head_m.M[3][0];
+    const float dy = cam_loc[1] - head_m.M[3][1];
+    const float dz = cam_loc[2] - head_m.M[3][2];
+
+    // Camera vector in the CURRENT (possibly overridden) HEAD frame
+    const Vec3 cam_head_cur{
+        (dx * hx[0] + dy * hx[1] + dz * hx[2]) / sx,
+        (dx * hy[0] + dy * hy[1] + dz * hy[2]) / sy,
+        (dx * hz[0] + dy * hz[1] + dz * hz[2]) / sz,
+    };
+
+    // Undo the last applied head delta (M_cur = M(q_applied) * M_base -> v_base = v_cur * M(q_applied))
+    // so head tracking computes against the unrotated animated HEAD frame without feedback oscillation.
+    const Vec3 cam_head_base = qrot_wxyz(g_head_applied_q, cam_head_cur);
+
+    const float dist = sqrtf(cam_head_base.x * cam_head_base.x +
+                             cam_head_base.y * cam_head_base.y +
+                             cam_head_base.z * cam_head_base.z);
+    if (dist < 1e-3f) {
+        out_yaw_deg = 0.0f;
+        out_pitch_deg = 0.0f;
+        return true;
+    }
+
+    // UE3 HEAD local axes: +X = char left, -Y = char up, +Z = char forward
+    const float nx = cam_head_base.x / dist;
+    const float ny = cam_head_base.y / dist;
+    const float nz = cam_head_base.z / dist;
+
+    float fade = 1.0f;
+    if (nz < -0.10f) {
+        fade = clampf((nz + 0.60f) / 0.50f, 0.0f, 1.0f);
+    }
+
+    const float horiz = sqrtf(nx * nx + nz * nz);
+    out_yaw_deg = clampf(atan2f(nx, nz) * kRadToDeg, -65.0f, 65.0f) * fade;
+    out_pitch_deg = clampf(atan2f(-ny, fmaxf(horiz, 0.05f)) * kRadToDeg, -38.0f, 38.0f) * fade;
+    return true;
+}
+
 // ============================================================================
 // Build EvalFaceState from FaceParams + loaded FaceFX libraries
 // ============================================================================
@@ -1102,7 +1257,8 @@ bool resolve_pose_locked(const char* name, bool native_first, facefx::PoseData& 
     return false;
 }
 
-EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look_yaw, float look_pitch)
+EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look_yaw, float look_pitch,
+                               bool head_look_active, float head_look_yaw, float head_look_pitch)
 {
     EvalFaceState e{};
     e.two_eyes = g_rig.two_eyes;
@@ -1124,6 +1280,8 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
     if (g_editor.open && g_editor.solo_preview && !g_editor.pose_name.empty()) {
         e.eyes_close = 0.0f;
         add_pose_name(g_editor.pose_name.c_str(), 1.0f, is_native_preferred_pose(g_editor.pose_name.c_str()));
+        e.face_active = true;
+        e.head_active = false;
         e.active = true;
         return e;
     }
@@ -1220,22 +1378,39 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
         add_pose_name("Eye_Up_Down_Down", clampf(-total_pitch / 25.0f, 0.0f, 1.25f));
     }
 
-    e.active = (p.expression != FaceExpression::None) || (e.pose_count > 0) || (e.eyes_close > 1e-4f) || look_active;
+    // Head Rotation & Tilt (Head Look at Camera + manual offsets)
+    const float total_head_yaw = clampf((head_look_active ? head_look_yaw : 0.0f) + clampf(p.head_yaw, -80.0f, 80.0f),
+                                        -85.0f, 85.0f);
+    const float total_head_pitch = clampf(
+        (head_look_active ? head_look_pitch : 0.0f) + clampf(p.head_pitch, -55.0f, 55.0f), -60.0f, 60.0f);
+    const float total_head_roll = clampf(p.head_roll, -45.0f, 45.0f);
+    e.head_yaw_deg = total_head_yaw;
+    e.head_pitch_deg = total_head_pitch;
+    e.head_roll_deg = total_head_roll;
+
+    e.head_active = (g_rig.head_bone_idx >= 0) &&
+                    (head_look_active || fabsf(total_head_yaw) > 1e-3f ||
+                     fabsf(total_head_pitch) > 1e-3f || fabsf(total_head_roll) > 1e-3f);
+    e.face_active = (p.expression != FaceExpression::None) || (e.pose_count > 0) ||
+                    (e.eyes_close > 1e-4f) || look_active;
+    e.active = e.face_active || e.head_active;
     return e;
 }
 
-void publish_status(bool look_active)
+void publish_status(bool look_active, bool head_look_active)
 {
     std::lock_guard<std::mutex> lk(g_mu);
     const auto& cdesc = kCharTable[static_cast<int>(g_rig.char_id)];
     g_status.unsupported_pawn = g_rig.unsupported_pawn;
     g_status.rig_ready = !g_rig.unsupported_pawn && g_rig.mesh_comp != nullptr &&
-                         (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0);
+                         (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0 || g_rig.head_bone_idx >= 0);
     g_status.two_eyes = g_rig.two_eyes;
     g_status.has_morphs = (g_rig.wink_target_count > 0);
     g_status.has_eyes = (g_rig.bone_idx[facefx::FB_L_EYE] >= 0 || g_rig.bone_idx[facefx::FB_R_EYE] >= 0) &&
                         g_rig.head_bone_idx >= 0;
+    g_status.has_head = (g_rig.head_bone_idx >= 0);
     g_status.look_at_active = look_active;
+    g_status.head_look_at_active = head_look_active;
     g_status.facial_bones_found = g_rig.facial_bones_found;
     g_status.wink_morphs_found = g_rig.wink_target_count;
     g_status.demo_poses_loaded = g_rig.demo_lib ? static_cast<int>(g_rig.demo_lib->poses.size()) : 0;
@@ -1275,6 +1450,9 @@ void face_install_hooks()
 void face_remove_hooks()
 {
     g_eval.active = false;
+    g_eval.face_active = false;
+    g_eval.head_active = false;
+    reset_head_applied_quat();
     if (g_animtree_morph_hooked && globals().anim_tree_get_active_morphs_addr) {
         MH_DisableHook(globals().anim_tree_get_active_morphs_addr);
         g_animtree_morph_hooked = false;
@@ -1342,6 +1520,8 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
 
     bool rig_changed = false;
     if (mesh_comp != g_rig.mesh_comp || skel_mesh != g_rig.skel_mesh || anim_tree != g_rig.anim_tree) {
+        reset_head_applied_quat();
+        g_head_look_valid = false;
         if (mesh_comp && skel_mesh && anim_tree) {
             safe_scan_rig(cur_pawn, mesh_comp, skel_mesh, anim_tree);
             // If switching to a 1-eyed character, clear right-eye blink param; reload editor pose for new char
@@ -1372,9 +1552,27 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
     }
 
     const bool rig_ok = !g_rig.unsupported_pawn && g_rig.mesh_comp != nullptr && g_rig.mesh_comp == mesh_comp &&
-                        (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0);
+                        (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0 || g_rig.head_bone_idx >= 0);
 
     bool dirty = (gen != g_applied_gen) || rig_changed || exit_flush;
+
+    bool head_look_active = false;
+    if (rig_ok && params.head_look_at_camera && cam_loc) {
+        float hyaw = 0.0f, hpitch = 0.0f;
+        if (compute_head_look_at_camera(mesh_comp, cam_loc, hyaw, hpitch)) {
+            head_look_active = true;
+            if (!g_head_look_valid || fabsf(hyaw - g_head_look_yaw) > 0.08f ||
+                fabsf(hpitch - g_head_look_pitch) > 0.08f) {
+                g_head_look_yaw = hyaw;
+                g_head_look_pitch = hpitch;
+                g_head_look_valid = true;
+                dirty = true;
+            }
+        }
+    } else if (g_head_look_valid) {
+        g_head_look_valid = false;
+        dirty = true;
+    }
 
     bool look_active = false;
     if (rig_ok && params.look_at_camera && cam_loc) {
@@ -1394,13 +1592,16 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
     }
 
     if (rig_ok) {
-        g_eval = build_eval_state(params, look_active, g_look_yaw, g_look_pitch);
+        g_eval = build_eval_state(params, look_active, g_look_yaw, g_look_pitch,
+                                  head_look_active, g_head_look_yaw, g_head_look_pitch);
     } else {
         g_eval.active = false;
+        g_eval.face_active = false;
+        g_eval.head_active = false;
     }
 
     if (photomode_active || exit_flush) {
-        publish_status(look_active);
+        publish_status(look_active, head_look_active);
     }
 
     const bool need_flush = rig_ok && dirty && (g_eval.active || g_was_active || exit_flush);
@@ -1412,6 +1613,8 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
     g_was_active = g_eval.active;
 
     if (!photomode_active && !g_eval.active) {
+        reset_head_applied_quat();
+        g_head_look_valid = false;
         g_rig.clear();
     }
 }

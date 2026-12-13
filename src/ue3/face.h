@@ -65,6 +65,12 @@ struct FaceParams {
     bool look_at_camera = false;
     float gaze_x = 0.0f;                // -1 (char right) .. +1 (char left)
     float gaze_y = 0.0f;                // -1 (down) .. +1 (up)
+
+    // Head Rotation & Tilt (additive local-space offsets on HEAD bone, degrees)
+    bool head_look_at_camera = false;
+    float head_yaw = 0.0f;              // -80 (char right) .. +80 (char left)
+    float head_pitch = 0.0f;            // -55 (down) .. +55 (up)
+    float head_roll = 0.0f;             // -45 (tilt char right) .. +45 (tilt char left)
 };
 
 struct FaceUiStatus {
@@ -73,7 +79,9 @@ struct FaceUiStatus {
     bool two_eyes = false;
     bool has_morphs = false;
     bool has_eyes = false;
+    bool has_head = false;
     bool look_at_active = false;
+    bool head_look_at_active = false;
     int facial_bones_found = 0;
     int wink_morphs_found = 0;
     int demo_poses_loaded = 0;

@@ -568,7 +568,7 @@ void dof_pre_calc_scene_view_step(void* local_player, void* pawn, const FreeCamP
 
     float af_depth = 0.0f;
     bool af_using_head = false;
-    const bool af_has_target = compute_autofocus_depth(pawn, pov, af_depth, af_using_head);
+    const bool af_has_target = photomode_active && compute_autofocus_depth(pawn, pov, af_depth, af_using_head);
     const float effective_dist =
         (params.auto_focus && af_has_target) ? pp_clampf(af_depth + params.focus_offset, 1.0f, 50000.0f)
                                              : params.focus_distance;

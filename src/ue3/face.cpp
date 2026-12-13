@@ -899,10 +899,25 @@ void safe_force_skel_update(void* mesh_comp)
     }
 }
 
+bool is_valid_rig_mesh(void* mesh_comp)
+{
+    if (!is_valid_uobject(mesh_comp)) return false;
+    void* cls = get_obj_class(mesh_comp);
+    char cls_name[64] = {};
+    if (!cls || !get_obj_name(cls, cls_name, sizeof(cls_name))) return false;
+    if (!str_icontains(cls_name, "SkeletalMeshComponent")) return false;
+
+    const auto& off = offsets();
+    if (off.skel_comp_mesh_off < 0) return false;
+    void* cur_skel = nullptr;
+    memcpy(&cur_skel, reinterpret_cast<const uint8_t*>(mesh_comp) + off.skel_comp_mesh_off, sizeof(cur_skel));
+    return cur_skel != nullptr && cur_skel == g_rig.skel_mesh && is_valid_uobject(cur_skel);
+}
+
 bool safe_get_bone_matrix(void* mesh_comp, int32_t bone_idx, FMatrix& out_m)
 {
     auto fn = globals().get_bone_matrix;
-    if (!fn || !is_valid_uobject(mesh_comp) || bone_idx < 0) return false;
+    if (!fn || bone_idx < 0 || !is_valid_rig_mesh(mesh_comp)) return false;
     __try {
         fn(mesh_comp, &out_m, bone_idx);
         return isfinite(out_m.M[3][0]) && isfinite(out_m.M[3][1]) && isfinite(out_m.M[3][2]);
@@ -1289,7 +1304,7 @@ void face_on_photomode_exit()
 bool face_get_head_world_pos(float out_pos[3])
 {
     if (!out_pos) return false;
-    if (g_rig.unsupported_pawn || g_rig.head_bone_idx < 0 || !is_valid_uobject(g_rig.mesh_comp)) return false;
+    if (g_rig.unsupported_pawn || g_rig.head_bone_idx < 0 || !is_valid_rig_mesh(g_rig.mesh_comp)) return false;
     FMatrix head_m{};
     if (!safe_get_bone_matrix(g_rig.mesh_comp, g_rig.head_bone_idx, head_m)) return false;
     out_pos[0] = head_m.M[3][0];
@@ -1395,6 +1410,10 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
 
     g_applied_gen = gen;
     g_was_active = g_eval.active;
+
+    if (!photomode_active && !g_eval.active) {
+        g_rig.clear();
+    }
 }
 
 }  // namespace ue3

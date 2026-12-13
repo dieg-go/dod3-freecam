@@ -298,9 +298,17 @@ void write_dof_fields(uint8_t* pp, const DofParams& p, float effective_dist, boo
     if (p.mode == DofMode::Disabled) {
         if (write_overrides) {
             ue3::pp_write_bool(pp, off.pp_ovr_enable_dof_off, off.pp_ovr_enable_dof_mask, true, max_sz);
+            ue3::pp_write_bool(pp, off.pp_ovr_dof_blur_kernel_off, off.pp_ovr_dof_blur_kernel_mask, true, max_sz);
+            ue3::pp_write_bool(pp, off.pp_ovr_dof_max_far_off, off.pp_ovr_dof_max_far_mask, true, max_sz);
+            ue3::pp_write_bool(pp, off.pp_ovr_dof_max_near_off, off.pp_ovr_dof_max_near_mask, true, max_sz);
+            ue3::pp_write_bool(pp, off.pp_ovr_dof_min_blur_off, off.pp_ovr_dof_min_blur_mask, true, max_sz);
             ue3::pp_write_bool(pp, off.pp_ovr_dof_interp_dur_off, off.pp_ovr_dof_interp_dur_mask, true, max_sz);
         }
         ue3::pp_write_bool(pp, off.pp_enable_dof_off, off.pp_enable_dof_mask, false, max_sz);
+        ue3::pp_write_float(pp, off.pp_dof_blur_kernel_off, 0.0f, max_sz);
+        ue3::pp_write_float(pp, off.pp_dof_max_far_off, 0.0f, max_sz);
+        ue3::pp_write_float(pp, off.pp_dof_max_near_off, 0.0f, max_sz);
+        ue3::pp_write_float(pp, off.pp_dof_min_blur_off, 0.0f, max_sz);
         ue3::pp_write_float(pp, off.pp_dof_interp_dur_off, 0.0f, max_sz);
         return;
     }

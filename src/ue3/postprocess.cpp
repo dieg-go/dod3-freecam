@@ -17,6 +17,31 @@ using FnClearPP = void(__fastcall*)(void* local_player, float blend_out_time);
 
 void* g_last_local_player = nullptr;
 bool g_lp_override_active = false;
+alignas(16) uint8_t g_saved_base_pp[1024] = {};
+int g_saved_base_pp_sz = 0;
+bool g_has_saved_base_pp = false;
+
+bool snapshot_base_pp_safe(const uint8_t* last_pp, int pp_sz)
+{
+    if (!last_pp || pp_sz <= 0 || pp_sz > static_cast<int>(sizeof(g_saved_base_pp))) return false;
+    __try {
+        memcpy(g_saved_base_pp, last_pp, static_cast<size_t>(pp_sz));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    // Zero embedded FLUTBlender (TArray<UTexture*> + TArray<float> + UBOOL bHasChanged = 36 bytes)
+    // so we never pass stale heap TArray pointers into OverridePostProcessSettings across frames.
+    const int lut_off = offsets().pp_color_grading_lut_blender_off;
+    constexpr int kLutBlenderSize = 36;
+    if (lut_off >= 0 && lut_off + kLutBlenderSize <= pp_sz) {
+        memset(g_saved_base_pp + lut_off, 0, kLutBlenderSize);
+    }
+
+    g_saved_base_pp_sz = pp_sz;
+    g_has_saved_base_pp = true;
+    return true;
+}
 
 bool call_override_pp_safe(void* local_player, const void* pp_buf, float blend_in_time)
 {
@@ -171,12 +196,35 @@ bool pp_is_base_reflection_ready()
 
 void postprocess_pre_calc_scene_view(void* local_player, void* pawn, const FreeCamPov& pov, bool photomode_active)
 {
+    const bool lp_changed = is_valid_uobject(local_player) && local_player != g_last_local_player;
     if (is_valid_uobject(local_player)) {
         g_last_local_player = local_player;
     }
+    if (lp_changed) {
+        g_has_saved_base_pp = false;
+        g_saved_base_pp_sz = 0;
+    }
+
+    const int pp_sz = globals().pp_settings_size;
+    if ((!g_lp_override_active || !g_has_saved_base_pp) && pp_is_base_reflection_ready()) {
+        if (const uint8_t* last_pp = pp_get_last_settings(local_player)) {
+            snapshot_base_pp_safe(last_pp, pp_sz);
+        }
+    }
 
     alignas(16) uint8_t pp_buf[1024] = {};
-    const int pp_sz = globals().pp_settings_size;
+    if (g_has_saved_base_pp && g_saved_base_pp_sz == pp_sz && pp_sz > 0 && pp_sz <= 1024) {
+        memcpy(pp_buf, g_saved_base_pp, static_cast<size_t>(pp_sz));
+        // Guard against a GC'd ColorGrading_LookupTable UTexture* across level transitions.
+        const int lut_tex_off = offsets().pp_color_grading_lut_tex_off;
+        if (lut_tex_off >= 0) {
+            void* lut_tex = pp_read_ptr(pp_buf, lut_tex_off, pp_sz);
+            if (lut_tex && !is_valid_uobject(lut_tex)) {
+                pp_write_ptr(pp_buf, lut_tex_off, nullptr, pp_sz);
+            }
+        }
+    }
+
     bool dof_wants_override = false;
     bool bloom_wants_override = false;
     bool color_wants_override = false;
@@ -207,6 +255,9 @@ void postprocess_on_photomode_exit()
         call_clear_pp_safe(g_last_local_player, 0.0f);
     }
     g_lp_override_active = false;
+    g_has_saved_base_pp = false;
+    g_saved_base_pp_sz = 0;
+    memset(g_saved_base_pp, 0, sizeof(g_saved_base_pp));
 
     dof_on_photomode_exit();
     bloom_on_photomode_exit();

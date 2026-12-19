@@ -71,6 +71,9 @@ struct PoseLibrary {
     const PoseData* find_pose(const char* name) const;
 };
 
+// Minimal self-contained RFC 1950 (zlib) inflater (shared with cutscene UPK loader).
+bool inflate_zlib(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst, size_t expected_len);
+
 // Parse an in-memory buffer containing a "FACB" v1740 archive (supports multi-entry class hash buckets).
 bool parse_facb(const uint8_t* data, size_t size, PoseLibrary& out_lib, std::string* out_err = nullptr);
 

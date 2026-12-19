@@ -285,7 +285,7 @@ bool inflate_deflate(const uint8_t* src, size_t src_len, std::vector<uint8_t>& d
     return true;
 }
 
-bool inflate_zlib(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst, size_t expected_len)
+bool inflate_zlib_impl(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst, size_t expected_len)
 {
     if (!src || src_len < 6) return false;
     const uint8_t cmf = src[0];
@@ -447,7 +447,7 @@ struct VirtualPkg {
             std::vector<uint8_t> tmp;
             for (const auto& [bc, bu] : blks) {
                 if (pos + bc > raw.size() || out_p + bu > lc.data.size()) return false;
-                if (!inflate_zlib(raw.data() + pos, bc, tmp, bu) || tmp.size() != bu) return false;
+                if (!inflate_zlib_impl(raw.data() + pos, bc, tmp, bu) || tmp.size() != bu) return false;
                 memcpy(lc.data.data() + out_p, tmp.data(), bu);
                 out_p += bu;
                 pos += bc;
@@ -518,6 +518,11 @@ struct LeBuf {
 };
 
 }  // namespace
+
+bool inflate_zlib(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst, size_t expected_len)
+{
+    return inflate_zlib_impl(src, src_len, dst, expected_len);
+}
 
 const char* facial_bone_name(int bone_id)
 {

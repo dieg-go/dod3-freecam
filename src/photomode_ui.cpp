@@ -35,6 +35,11 @@ float g_editor_rot_scale = 1.0f;
 float g_editor_nudge[3] = {};
 char g_editor_status_msg[128] = {};
 
+// Cutscene Pose Player UI state (render thread only)
+char g_pose_capture_name[64] = {};
+int g_pose_capture_face_idx = 1;  // Default: "Smile_All1"
+char g_pose_status_msg[128] = {};
+
 const char* default_pose_for_params(const FaceParams& p)
 {
     switch (p.expression) {
@@ -196,19 +201,41 @@ void draw_face_tab()
     FaceParams p = face_get_params();
     bool changed = false;
 
+    const float arrow_w = ImGui::GetFrameHeight();
+    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    const float combo_w = ImGui::CalcItemWidth() - (arrow_w + spacing) * 2.0f;
+    const float cw = combo_w > 80.0f ? combo_w : 80.0f;
+
     // 1. Full-Face Expression Preset
     ImGui::TextUnformatted("Expression");
-    if (ImGui::BeginCombo("Preset", face_expression_name(p.expression))) {
-        for (int i = 0; i < static_cast<int>(FaceExpression::Count); i++) {
-            const auto e = static_cast<FaceExpression>(i);
-            const bool selected = (p.expression == e);
-            if (ImGui::Selectable(face_expression_name(e), selected)) {
-                p.expression = e;
-                changed = true;
+    {
+        const int cnt = static_cast<int>(FaceExpression::Count);
+        int cur = static_cast<int>(p.expression);
+        ImGui::SetNextItemWidth(cw);
+        if (ImGui::BeginCombo("##ExprPresetCombo", face_expression_name(p.expression))) {
+            for (int i = 0; i < cnt; i++) {
+                const auto e = static_cast<FaceExpression>(i);
+                const bool selected = (p.expression == e);
+                if (ImGui::Selectable(face_expression_name(e), selected)) {
+                    p.expression = e;
+                    changed = true;
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
             }
-            if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##prev_expr", ImGuiDir_Left)) {
+            p.expression = static_cast<FaceExpression>((cur - 1 + cnt) % cnt);
+            changed = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##next_expr", ImGuiDir_Right)) {
+            p.expression = static_cast<FaceExpression>((cur + 1) % cnt);
+            changed = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::TextUnformatted("Preset");
     }
 
     const bool has_weighted_expr = (p.expression != FaceExpression::None && p.expression != FaceExpression::NeutralOpen);
@@ -230,33 +257,67 @@ void draw_face_tab()
 
     // 2. Mix & Match (FaceFX Eye_* and Mouth_* Presets)
     ImGui::TextUnformatted("Mix & Match");
-    if (ImGui::BeginCombo("Eyes", face_eye_preset_name(p.eye_preset))) {
-        for (int i = 0; i < static_cast<int>(FaceEyePreset::Count); i++) {
-            const auto e = static_cast<FaceEyePreset>(i);
-            const bool selected = (p.eye_preset == e);
-            if (ImGui::Selectable(face_eye_preset_name(e), selected)) {
-                p.eye_preset = e;
-                changed = true;
+    {
+        const int cnt = static_cast<int>(FaceEyePreset::Count);
+        int cur = static_cast<int>(p.eye_preset);
+        ImGui::SetNextItemWidth(cw);
+        if (ImGui::BeginCombo("##EyePresetCombo", face_eye_preset_name(p.eye_preset))) {
+            for (int i = 0; i < cnt; i++) {
+                const auto e = static_cast<FaceEyePreset>(i);
+                const bool selected = (p.eye_preset == e);
+                if (ImGui::Selectable(face_eye_preset_name(e), selected)) {
+                    p.eye_preset = e;
+                    changed = true;
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
             }
-            if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##prev_eye", ImGuiDir_Left)) {
+            p.eye_preset = static_cast<FaceEyePreset>((cur - 1 + cnt) % cnt);
+            changed = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##next_eye", ImGuiDir_Right)) {
+            p.eye_preset = static_cast<FaceEyePreset>((cur + 1) % cnt);
+            changed = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::TextUnformatted("Eyes");
     }
     ImGui::BeginDisabled(p.eye_preset == FaceEyePreset::None);
     if (ImGui::SliderFloat("Eyes Intensity", &p.eye_intensity, 0.0f, 1.5f, "%.2f")) changed = true;
     ImGui::EndDisabled();
 
-    if (ImGui::BeginCombo("Mouth", face_mouth_preset_name(p.mouth_preset))) {
-        for (int i = 0; i < static_cast<int>(FaceMouthPreset::Count); i++) {
-            const auto m = static_cast<FaceMouthPreset>(i);
-            const bool selected = (p.mouth_preset == m);
-            if (ImGui::Selectable(face_mouth_preset_name(m), selected)) {
-                p.mouth_preset = m;
-                changed = true;
+    {
+        const int cnt = static_cast<int>(FaceMouthPreset::Count);
+        int cur = static_cast<int>(p.mouth_preset);
+        ImGui::SetNextItemWidth(cw);
+        if (ImGui::BeginCombo("##MouthPresetCombo", face_mouth_preset_name(p.mouth_preset))) {
+            for (int i = 0; i < cnt; i++) {
+                const auto m = static_cast<FaceMouthPreset>(i);
+                const bool selected = (p.mouth_preset == m);
+                if (ImGui::Selectable(face_mouth_preset_name(m), selected)) {
+                    p.mouth_preset = m;
+                    changed = true;
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
             }
-            if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##prev_mouth", ImGuiDir_Left)) {
+            p.mouth_preset = static_cast<FaceMouthPreset>((cur - 1 + cnt) % cnt);
+            changed = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##next_mouth", ImGuiDir_Right)) {
+            p.mouth_preset = static_cast<FaceMouthPreset>((cur + 1) % cnt);
+            changed = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::TextUnformatted("Mouth");
     }
     ImGui::BeginDisabled(p.mouth_preset == FaceMouthPreset::None);
     if (ImGui::SliderFloat("Mouth Intensity", &p.mouth_intensity, 0.0f, 1.5f, "%.2f")) changed = true;
@@ -345,6 +406,246 @@ void draw_face_tab()
                 face_editor_close();
             }
         }
+    }
+}
+
+void draw_pose_tab()
+{
+    const FaceUiStatus fst = face_get_status();
+    if (fst.unsupported_pawn) {
+        ImGui::TextDisabled("Character: %s (%s)", fst.char_name[0] ? fst.char_name : "Unknown",
+                            fst.skel_name[0] ? fst.skel_name : "-");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Cutscene poses are only supported for playable humanoid characters.");
+        return;
+    }
+    if (!fst.rig_ready) {
+        ImGui::TextDisabled("Waiting for playable character rig...");
+        return;
+    }
+
+    face_cutscene_ensure_scanned();
+    const CutscenePlayerStatus cs = face_cutscene_get_status();
+
+    ImGui::Text("%s", fst.char_name[0] ? fst.char_name : "Playable Character");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%d cutscene AnimSet%s)", cs.animset_count, cs.animset_count == 1 ? "" : "s");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Rescan")) {
+        face_cutscene_rescan();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // Character Rotation (spins the character around vertical Z axis)
+    FaceParams p = face_get_params();
+    if (ImGui::SliderFloat("Character Rotation", &p.char_yaw_deg, -180.0f, 180.0f, "%.1f deg")) {
+        face_set_params(p);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("0##char_yaw")) {
+        p.char_yaw_deg = 0.0f;
+        face_set_params(p);
+    }
+
+    ImGui::Separator();
+
+    // 1. Cutscene Animation Player
+    ImGui::TextUnformatted("Cutscene Player (*_SP.umap)");
+
+    const float arrow_w = ImGui::GetFrameHeight();
+    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    const float combo_w = ImGui::CalcItemWidth() - (arrow_w + spacing) * 2.0f;
+
+    const char* cur_as = cs.animset_label[0] ? cs.animset_label : "(Select cutscene...)";
+    ImGui::SetNextItemWidth(combo_w > 80.0f ? combo_w : 80.0f);
+    if (ImGui::BeginCombo("##CutsceneCombo", cur_as)) {
+        for (int i = 0; i < cs.animset_count; i++) {
+            char lbl[160] = {};
+            if (!face_cutscene_animset_label(i, lbl, sizeof(lbl))) continue;
+            const bool sel = (cs.selected_animset == i);
+            if (ImGui::Selectable(lbl, sel)) {
+                face_cutscene_select_animset(i);
+            }
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::BeginDisabled(cs.animset_count <= 0);
+    ImGui::SameLine(0.0f, spacing);
+    if (ImGui::ArrowButton("##prev_as", ImGuiDir_Left)) {
+        const int next_i = (cs.selected_animset <= 0) ? (cs.animset_count - 1) : (cs.selected_animset - 1);
+        face_cutscene_select_animset(next_i);
+    }
+    ImGui::SameLine(0.0f, spacing);
+    if (ImGui::ArrowButton("##next_as", ImGuiDir_Right)) {
+        const int next_i = (cs.selected_animset < 0 || cs.selected_animset + 1 >= cs.animset_count)
+                               ? 0
+                               : (cs.selected_animset + 1);
+        face_cutscene_select_animset(next_i);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, spacing);
+    ImGui::TextUnformatted("Cutscene");
+
+    if (cs.seq_count > 0) {
+        char cur_seq[128] = "(Select cut...)";
+        if (cs.selected_seq >= 0) {
+            face_cutscene_seq_label(cs.selected_seq, cur_seq, sizeof(cur_seq));
+        }
+        ImGui::SetNextItemWidth(combo_w > 80.0f ? combo_w : 80.0f);
+        if (ImGui::BeginCombo("##CutCombo", cur_seq)) {
+            for (int i = 0; i < cs.seq_count; i++) {
+                char lbl[128] = {};
+                if (!face_cutscene_seq_label(i, lbl, sizeof(lbl))) continue;
+                const bool sel = (cs.selected_seq == i);
+                if (ImGui::Selectable(lbl, sel)) {
+                    face_cutscene_select_seq(i);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##prev_seq", ImGuiDir_Left)) {
+            const int next_i = (cs.selected_seq <= 0) ? (cs.seq_count - 1) : (cs.selected_seq - 1);
+            face_cutscene_select_seq(next_i);
+        }
+        ImGui::SameLine(0.0f, spacing);
+        if (ImGui::ArrowButton("##next_seq", ImGuiDir_Right)) {
+            const int next_i = (cs.selected_seq < 0 || cs.selected_seq + 1 >= cs.seq_count)
+                                   ? 0
+                                   : (cs.selected_seq + 1);
+            face_cutscene_select_seq(next_i);
+        }
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::TextUnformatted("Cut");
+    }
+
+    static constexpr const char* kModeNames[] = { "Full Body + Face", "Body Only", "Face Only" };
+    int mode_i = static_cast<int>(cs.mode);
+    if (mode_i < 0 || mode_i > 2) mode_i = 0;
+    if (ImGui::Combo("Apply Mode", &mode_i, kModeNames, 3)) {
+        face_cutscene_set_mode(static_cast<CutscenePoseMode>(mode_i));
+    }
+
+    const bool has_seq = (cs.selected_seq >= 0 && cs.num_frames > 0);
+    ImGui::BeginDisabled(!has_seq);
+
+    // Transport buttons
+    if (ImGui::Button(cs.playing ? "Pause" : "Play")) {
+        face_cutscene_set_playing(!cs.playing);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("<<")) face_cutscene_step_frame(-10.0f);
+    ImGui::SameLine();
+    if (ImGui::Button("<")) face_cutscene_step_frame(-1.0f);
+    ImGui::SameLine();
+    if (ImGui::Button(">")) face_cutscene_step_frame(1.0f);
+    ImGui::SameLine();
+    if (ImGui::Button(">>")) face_cutscene_step_frame(10.0f);
+    ImGui::SameLine();
+    if (ImGui::Button("Stop")) {
+        face_cutscene_stop();
+    }
+
+    // Frame scrubber
+    const float max_f = static_cast<float>(cs.num_frames > 1 ? cs.num_frames - 1 : 0);
+    float f = cs.frame;
+    char fmt_buf[32];
+    snprintf(fmt_buf, sizeof(fmt_buf), "%%.1f / %d", cs.num_frames > 0 ? cs.num_frames - 1 : 0);
+    if (ImGui::SliderFloat("Frame", &f, 0.0f, max_f > 0.0f ? max_f : 1.0f, fmt_buf)) {
+        face_cutscene_set_frame(f);
+    }
+
+    float spd = cs.speed;
+    if (ImGui::SliderFloat("Speed", &spd, 0.10f, 2.00f, "%.2fx")) {
+        face_cutscene_set_speed(spd);
+    }
+    bool loop = cs.loop;
+    if (ImGui::Checkbox("Loop", &loop)) {
+        face_cutscene_set_loop(loop);
+    }
+    ImGui::SameLine();
+    bool active = cs.active;
+    if (ImGui::Checkbox("Active", &active)) {
+        face_cutscene_set_active(active);
+    }
+
+    // 2. Capture Current Frame
+    if (ImGui::CollapsingHeader("Capture Frame")) {
+        ImGui::InputTextWithHint("Pose Name", "Auto (<Cut>_F<frame>)", g_pose_capture_name, sizeof(g_pose_capture_name));
+        if (ImGui::Button("Save Body Pose")) {
+            face_cutscene_capture_body_pose(g_pose_capture_name, g_pose_status_msg, sizeof(g_pose_status_msg));
+        }
+
+        ImGui::Spacing();
+        const int ep_cnt = face_editor_pose_count();
+        if (g_pose_capture_face_idx < 0 || g_pose_capture_face_idx >= ep_cnt) g_pose_capture_face_idx = 0;
+        const char* cur_ep = face_editor_pose_name(g_pose_capture_face_idx);
+        if (ImGui::BeginCombo("Face Slot", cur_ep)) {
+            for (int i = 0; i < ep_cnt; i++) {
+                const char* nm = face_editor_pose_name(i);
+                const bool sel = (g_pose_capture_face_idx == i);
+                if (ImGui::Selectable(nm, sel)) {
+                    g_pose_capture_face_idx = i;
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::Button("Capture Face Override")) {
+            face_cutscene_capture_face_override(face_editor_pose_name(g_pose_capture_face_idx),
+                                                g_pose_status_msg, sizeof(g_pose_status_msg));
+        }
+    }
+
+    ImGui::EndDisabled();
+
+    if (g_pose_status_msg[0]) {
+        ImGui::TextWrapped("%s", g_pose_status_msg);
+    } else if (cs.status_msg[0]) {
+        ImGui::TextDisabled("%s", cs.status_msg);
+    }
+
+    ImGui::Separator();
+
+    // 3. Saved Body Poses (dod3_poses.ini)
+    const int bp_cnt = face_body_pose_count();
+    ImGui::TextUnformatted("Saved Poses (dod3_poses.ini)");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reload##body_poses")) {
+        face_reload_body_poses();
+    }
+    if (bp_cnt > 0) {
+        char cur_bp[96] = "None (Game Default)";
+        if (p.body_pose_idx >= 0 && p.body_pose_idx < bp_cnt) {
+            face_body_pose_name(p.body_pose_idx, cur_bp, sizeof(cur_bp));
+        } else if (p.body_pose_idx >= bp_cnt) {
+            p.body_pose_idx = -1;
+            face_set_params(p);
+        }
+        if (ImGui::BeginCombo("Saved Pose", cur_bp)) {
+            if (ImGui::Selectable("None (Game Default)", p.body_pose_idx < 0)) {
+                p.body_pose_idx = -1;
+                face_set_params(p);
+            }
+            for (int i = 0; i < bp_cnt; i++) {
+                char nm[96] = {};
+                if (!face_body_pose_name(i, nm, sizeof(nm))) continue;
+                const bool sel = (p.body_pose_idx == i);
+                if (ImGui::Selectable(nm, sel)) {
+                    face_cutscene_stop();
+                    p.body_pose_idx = i;
+                    face_set_params(p);
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    } else {
+        ImGui::TextDisabled("No saved poses for %s yet.", fst.char_name[0] ? fst.char_name : "this character");
     }
 }
 
@@ -987,6 +1288,10 @@ void photomode_ui_draw()
             }
             if (ImGui::BeginTabItem("Face")) {
                 draw_face_tab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Pose")) {
+                draw_pose_tab();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("DOF")) {

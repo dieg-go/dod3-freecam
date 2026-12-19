@@ -1,4 +1,5 @@
 #include "ue3/face.h"
+#include "ue3/cutscene_anim.h"
 #include "ue3/facefx_loader.h"
 #include "ue3/reflect.h"
 #include "ue3/scanner.h"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace dod3 {
 
@@ -249,8 +251,156 @@ constexpr const char* kEditablePoses[] = {
 constexpr int kEditablePoseCount = static_cast<int>(sizeof(kEditablePoses) / sizeof(kEditablePoses[0]));
 
 std::wstring g_overrides_path;
+std::wstring g_poses_path;
 std::atomic<bool> g_editor_enabled{ false };
 facefx::OverrideMap g_overrides;  // guarded by g_mu
+
+struct BodyPoseBone {
+    std::string bone_name;
+    float rot[4] = { 0.0f, 0.0f, 0.0f, 1.0f };  // UE3 FBoneAtom FQuat (x, y, z, w)
+    float dp_ue[3] = {};                        // Optional UE3 local translation delta (facial bones)
+    bool has_dp = false;
+};
+
+struct BodyPoseDef {
+    std::string char_key;
+    std::string name;
+    std::vector<BodyPoseBone> bones;
+};
+
+std::vector<BodyPoseDef> g_body_poses;  // guarded by g_mu
+
+struct CutscenePlayerState {
+    bool scanned = false;
+    std::string scanned_char_key;
+    std::vector<cutscene::AnimSetRef> animsets;
+    int selected_animset = -1;
+    cutscene::AnimSetData cur_animset;
+    int selected_seq = -1;
+    cutscene::LoadedSeq loaded_seq;
+    bool active = false;
+    bool playing = false;
+    bool loop = true;
+    float frame = 0.0f;
+    float speed = 1.0f;
+    CutscenePoseMode mode = CutscenePoseMode::FullBodyAndFace;
+    std::string status_msg;
+
+    void clear_loaded()
+    {
+        selected_animset = -1;
+        cur_animset = cutscene::AnimSetData{};
+        selected_seq = -1;
+        loaded_seq = cutscene::LoadedSeq{};
+        active = false;
+        playing = false;
+        frame = 0.0f;
+    }
+
+    void clear_all()
+    {
+        scanned = false;
+        scanned_char_key.clear();
+        animsets.clear();
+        clear_loaded();
+        status_msg.clear();
+    }
+};
+
+CutscenePlayerState g_cs;  // guarded by g_mu
+LARGE_INTEGER g_cs_qpc_freq{};
+LARGE_INTEGER g_cs_last_qpc{};
+bool g_cs_qpc_init = false;
+
+bool save_body_poses_ini_locked()
+{
+    if (g_poses_path.empty()) return false;
+    FILE* fp = _wfopen(g_poses_path.c_str(), L"w");
+    if (!fp) return false;
+
+    fprintf(fp, "# Drakengard 3 Photo Mode - Full-Body Cutscene Poses\n");
+    fprintf(fp, "# Format: [CharacterKey:PoseName]\n");
+    fprintf(fp, "# BoneName = qx qy qz qw [dp_x dp_y dp_z]  (UE3 FBoneAtom local space)\n\n");
+
+    for (const auto& def : g_body_poses) {
+        fprintf(fp, "[%s:%s]\n", def.char_key.c_str(), def.name.c_str());
+        for (const auto& b : def.bones) {
+            if (b.has_dp) {
+                fprintf(fp, "%s = %.6f %.6f %.6f %.6f %.4f %.4f %.4f\n",
+                        b.bone_name.c_str(),
+                        (double)b.rot[0], (double)b.rot[1], (double)b.rot[2], (double)b.rot[3],
+                        (double)b.dp_ue[0], (double)b.dp_ue[1], (double)b.dp_ue[2]);
+            } else {
+                fprintf(fp, "%s = %.6f %.6f %.6f %.6f\n",
+                        b.bone_name.c_str(),
+                        (double)b.rot[0], (double)b.rot[1], (double)b.rot[2], (double)b.rot[3]);
+            }
+        }
+        fprintf(fp, "\n");
+    }
+    fclose(fp);
+    return true;
+}
+
+bool load_body_poses_ini_locked()
+{
+    g_body_poses.clear();
+    if (g_poses_path.empty()) return false;
+    FILE* fp = _wfopen(g_poses_path.c_str(), L"r");
+    if (!fp) return false;
+
+    auto trim = [](std::string s) {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+        return s.substr(a, b - a);
+    };
+
+    BodyPoseDef* cur = nullptr;
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        std::string s(line);
+        const size_t cmt = s.find_first_of("#;");
+        if (cmt != std::string::npos) s.resize(cmt);
+        s = trim(std::move(s));
+        if (s.empty()) continue;
+
+        if (s.front() == '[' && s.back() == ']') {
+            const std::string sec = trim(s.substr(1, s.size() - 2));
+            const size_t colon = sec.find(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < sec.size()) {
+                BodyPoseDef def{};
+                def.char_key = trim(sec.substr(0, colon));
+                def.name = trim(sec.substr(colon + 1));
+                g_body_poses.push_back(std::move(def));
+                cur = &g_body_poses.back();
+            } else {
+                cur = nullptr;
+            }
+            continue;
+        }
+
+        if (!cur) continue;
+        const size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string bname = trim(s.substr(0, eq));
+        const std::string vals = trim(s.substr(eq + 1));
+        if (bname.empty()) continue;
+
+        BodyPoseBone b{};
+        b.bone_name = bname;
+        const int n = sscanf(vals.c_str(), "%f %f %f %f %f %f %f",
+                             &b.rot[0], &b.rot[1], &b.rot[2], &b.rot[3],
+                             &b.dp_ue[0], &b.dp_ue[1], &b.dp_ue[2]);
+        if (n == 4 || n == 7) {
+            b.has_dp = (n == 7);
+            cur->bones.push_back(std::move(b));
+        }
+    }
+    fclose(fp);
+    return true;
+}
 
 struct EditorState {
     bool open = false;
@@ -424,6 +574,12 @@ CharId detect_character(void* pawn, const char* skel_name)
 constexpr int kMaxWinkTargets = 8;
 constexpr int kMaxActivePoses = 16;
 
+struct RigBoneRef {
+    std::string name;
+    int32_t idx = -1;
+    float ref_pos_ue[3] = {};
+};
+
 struct ScannedRig {
     void* mesh_comp = nullptr;
     void* skel_mesh = nullptr;
@@ -435,12 +591,15 @@ struct ScannedRig {
     bool unsupported_pawn = false;
     char skel_name[64] = {};
 
+    int root_bone_idx = -1;
     int head_bone_idx = -1;
     int bone_idx[facefx::FB_Count];
     float ref_pos_ue[facefx::FB_Count][3];
     float ref_rot_ue[facefx::FB_Count][4];  // FQuat (x, y, z, w)
     float ref_rot_fx[facefx::FB_Count][4];  // FxQuat (w, x, y, z)
     int facial_bones_found = 0;
+    float mcenter_len = 0.0f;
+    std::vector<RigBoneRef> all_bones;
 
     void* wink_targets[kMaxWinkTargets] = {};
     int wink_target_count = 0;
@@ -459,6 +618,7 @@ struct ScannedRig {
         two_eyes = false;
         unsupported_pawn = false;
         skel_name[0] = '\0';
+        root_bone_idx = -1;
         head_bone_idx = -1;
         for (int i = 0; i < facefx::FB_Count; i++) {
             bone_idx[i] = -1;
@@ -469,6 +629,8 @@ struct ScannedRig {
             ref_rot_fx[i][1] = ref_rot_fx[i][2] = ref_rot_fx[i][3] = 0.0f;
         }
         facial_bones_found = 0;
+        mcenter_len = 0.0f;
+        all_bones.clear();
         wink_target_count = 0;
         for (int i = 0; i < kMaxWinkTargets; i++) wink_targets[i] = nullptr;
         live_native_buf = facefx::PoseLibrary{};
@@ -482,17 +644,28 @@ struct ActivePoseEntry {
     float weight = 0.0f;
 };
 
+struct ResolvedBodyBone {
+    int32_t bone_idx = -1;
+    float rot[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float pos_ue[3] = {};
+    bool has_pos = false;
+};
+
 struct EvalFaceState {
     bool active = false;
+    bool body_pose_active = false;
+    bool char_yaw_active = false;
     bool face_active = false;
     bool head_active = false;
     bool two_eyes = false;
     float eyes_close = 0.0f;
+    float char_yaw_deg = 0.0f;
     float head_yaw_deg = 0.0f;
     float head_pitch_deg = 0.0f;
     float head_roll_deg = 0.0f;
     int pose_count = 0;
     ActivePoseEntry poses[kMaxActivePoses] = {};
+    std::vector<ResolvedBodyBone> body_bones;
 };
 
 std::mutex g_mu;
@@ -578,9 +751,64 @@ void apply_head_rotation(TArray<FBoneAtom>* atoms)
     memcpy(g_head_applied_q, q_delta, sizeof(g_head_applied_q));
 }
 
+void apply_body_pose(TArray<FBoneAtom>* atoms)
+{
+    if (!g_eval.body_pose_active || g_eval.body_bones.empty()) return;
+    for (const auto& b : g_eval.body_bones) {
+        if (b.bone_idx < 0 || b.bone_idx >= atoms->Count) continue;
+        FBoneAtom& atom = atoms->Data[b.bone_idx];
+        atom.rot[0] = b.rot[0];
+        atom.rot[1] = b.rot[1];
+        atom.rot[2] = b.rot[2];
+        atom.rot[3] = b.rot[3];
+        if (b.has_pos) {
+            atom.trans[0] = b.pos_ue[0];
+            atom.trans[1] = b.pos_ue[1];
+            atom.trans[2] = b.pos_ue[2];
+        }
+    }
+}
+
+void apply_char_yaw(TArray<FBoneAtom>* atoms)
+{
+    const int idx = g_rig.root_bone_idx;
+    if (!g_eval.char_yaw_active || idx < 0 || idx >= atoms->Count) return;
+
+    const float half = g_eval.char_yaw_deg * kDegToRad * 0.5f;
+    const float q_yaw_z[4] = { cosf(half), 0.0f, 0.0f, sinf(half) };
+
+    FBoneAtom& atom = atoms->Data[idx];
+    float q_root[4] = { atom.rot[3], atom.rot[0], atom.rot[1], atom.rot[2] };
+    qnormalize_wxyz(q_root);
+
+    // UE3 row-vector convention: M(q_yaw_z * q_root) = M(q_root) * M(q_yaw_z),
+    // rotating the entire character around Component/World vertical Z-axis in place.
+    float q_final[4] = {};
+    qmul_wxyz(q_yaw_z, q_root, q_final);
+    qnormalize_wxyz(q_final);
+
+    const float dot = q_final[0] * q_root[0] + q_final[1] * q_root[1] +
+                      q_final[2] * q_root[2] + q_final[3] * q_root[3];
+    if (dot < 0.0f) {
+        q_final[0] = -q_final[0];
+        q_final[1] = -q_final[1];
+        q_final[2] = -q_final[2];
+        q_final[3] = -q_final[3];
+    }
+
+    atom.rot[0] = q_final[1];
+    atom.rot[1] = q_final[2];
+    atom.rot[2] = q_final[3];
+    atom.rot[3] = q_final[0];
+}
+
 void apply_facial_bones(TArray<FBoneAtom>* atoms)
 {
     if (!g_eval.active || !atoms || !ptr_plausible(atoms->Data) || atoms->Count <= 0) return;
+
+    // Apply full-body cutscene pose & character yaw rotation first (head & face overrides layer cleanly on top)
+    apply_body_pose(atoms);
+    apply_char_yaw(atoms);
 
     // Apply additive HEAD rotation & tilt (independent of facial expression overrides)
     apply_head_rotation(atoms);
@@ -903,6 +1131,19 @@ void scan_rig_impl(void* pawn, void* mesh_comp, void* skel_mesh, void* anim_tree
                 FName fn{};
                 memcpy(&fn, bone_ptr, sizeof(fn));
                 if (!read_fname(fn, bname, sizeof(bname))) continue;
+
+                RigBoneRef rref{};
+                rref.name = bname;
+                rref.idx = i;
+                memcpy(rref.ref_pos_ue, bone_ptr + kMeshBonePosOff, 12);
+                if (_stricmp(bname, "M_ROOT") == 0) {
+                    g_rig.root_bone_idx = i;
+                } else if (_stricmp(bname, "M_CENTER") == 0) {
+                    g_rig.mcenter_len = sqrtf(rref.ref_pos_ue[0] * rref.ref_pos_ue[0] +
+                                              rref.ref_pos_ue[1] * rref.ref_pos_ue[1] +
+                                              rref.ref_pos_ue[2] * rref.ref_pos_ue[2]);
+                }
+                g_rig.all_bones.push_back(std::move(rref));
 
                 if (_stricmp(bname, "HEAD") == 0) {
                     g_rig.head_bone_idx = i;
@@ -1388,12 +1629,79 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
     e.head_pitch_deg = total_head_pitch;
     e.head_roll_deg = total_head_roll;
 
+    // Resolve live cutscene animation player OR saved full-body pose (g_mu already held)
+    if (g_cs.active && !g_cs.loaded_seq.track_bones.empty() && !g_rig.all_bones.empty()) {
+        const float scale_ratio =
+            (g_rig.mcenter_len > 1.0f && g_cs.loaded_seq.demo_mcenter_len > 1.0f)
+                ? (g_cs.loaded_seq.demo_mcenter_len / g_rig.mcenter_len)
+                : 1.0f;
+        std::vector<cutscene::SampledBone> sampled;
+        cutscene::sample_sequence_frame(g_cs.loaded_seq, g_cs.frame, scale_ratio,
+                                        static_cast<cutscene::SampleMode>(g_cs.mode), sampled);
+        e.body_bones.reserve(sampled.size());
+        for (const auto& sb : sampled) {
+            if (!sb.bone_name) continue;
+            for (const auto& rb : g_rig.all_bones) {
+                if (_stricmp(rb.name.c_str(), sb.bone_name) == 0) {
+                    ResolvedBodyBone r{};
+                    r.bone_idx = rb.idx;
+                    memcpy(r.rot, sb.rot_ue, sizeof(r.rot));
+                    if (sb.has_dp) {
+                        r.has_pos = true;
+                        r.pos_ue[0] = rb.ref_pos_ue[0] + sb.dp_ue[0];
+                        r.pos_ue[1] = rb.ref_pos_ue[1] + sb.dp_ue[1];
+                        r.pos_ue[2] = rb.ref_pos_ue[2] + sb.dp_ue[2];
+                    }
+                    e.body_bones.push_back(r);
+                    break;
+                }
+            }
+        }
+        e.body_pose_active = !e.body_bones.empty();
+    } else if (p.body_pose_idx >= 0 && !g_rig.all_bones.empty()) {
+        const char* ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+        int match_i = 0;
+        for (const auto& def : g_body_poses) {
+            if (_stricmp(def.char_key.c_str(), ckey) != 0 && _stricmp(def.char_key.c_str(), "All") != 0) continue;
+            if (match_i == p.body_pose_idx) {
+                e.body_bones.reserve(def.bones.size());
+                for (const auto& bb : def.bones) {
+                    for (const auto& rb : g_rig.all_bones) {
+                        if (_stricmp(rb.name.c_str(), bb.bone_name.c_str()) == 0) {
+                            ResolvedBodyBone r{};
+                            r.bone_idx = rb.idx;
+                            memcpy(r.rot, bb.rot, sizeof(r.rot));
+                            if (bb.has_dp) {
+                                r.has_pos = true;
+                                r.pos_ue[0] = rb.ref_pos_ue[0] + bb.dp_ue[0];
+                                r.pos_ue[1] = rb.ref_pos_ue[1] + bb.dp_ue[1];
+                                r.pos_ue[2] = rb.ref_pos_ue[2] + bb.dp_ue[2];
+                            }
+                            e.body_bones.push_back(r);
+                            break;
+                        }
+                    }
+                }
+                e.body_pose_active = !e.body_bones.empty();
+                break;
+            }
+            match_i++;
+        }
+    }
+
+    e.char_yaw_deg = clampf(p.char_yaw_deg, -180.0f, 180.0f);
+    e.char_yaw_active = (g_rig.root_bone_idx >= 0) && (fabsf(e.char_yaw_deg) > 1e-3f);
+
     e.head_active = (g_rig.head_bone_idx >= 0) &&
                     (head_look_active || fabsf(total_head_yaw) > 1e-3f ||
                      fabsf(total_head_pitch) > 1e-3f || fabsf(total_head_roll) > 1e-3f);
-    e.face_active = (p.expression != FaceExpression::None) || (e.pose_count > 0) ||
-                    (e.eyes_close > 1e-4f) || look_active;
-    e.active = e.face_active || e.head_active;
+    // When cutscene playback is driving the face (Full Body + Face or Face Only),
+    // don't let Face tab overrides clobber the cutscene's 38 facial bones.
+    const bool cs_owns_face = g_cs.active && e.body_pose_active && (g_cs.mode != CutscenePoseMode::BodyOnly);
+    e.face_active = !cs_owns_face &&
+                    ((p.expression != FaceExpression::None) || (e.pose_count > 0) ||
+                     (e.eyes_close > 1e-4f) || look_active);
+    e.active = e.body_pose_active || e.char_yaw_active || e.face_active || e.head_active;
     return e;
 }
 
@@ -1475,6 +1783,7 @@ void face_remove_hooks()
 void face_on_photomode_exit()
 {
     face_editor_close();
+    face_cutscene_stop();
     face_reset_all();
     g_req_exit_flush.store(true, std::memory_order_release);
 }
@@ -1536,6 +1845,12 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
                     load_editor_pose_locked(cur_pose.c_str());
                     g_params_gen.fetch_add(1, std::memory_order_release);
                 }
+                const char* new_ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+                if (g_cs.scanned && _stricmp(g_cs.scanned_char_key.c_str(), new_ckey) != 0) {
+                    g_cs.clear_all();
+                    g_params.body_pose_idx = -1;
+                    g_params_gen.fetch_add(1, std::memory_order_release);
+                }
             }
         } else {
             g_rig.clear();
@@ -1555,6 +1870,45 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
                         (g_rig.facial_bones_found > 0 || g_rig.wink_target_count > 0 || g_rig.head_bone_idx >= 0);
 
     bool dirty = (gen != g_applied_gen) || rig_changed || exit_flush;
+
+    // Advance live cutscene playback using wall-clock dt (works even while world is frozen)
+    if (rig_ok && photomode_active) {
+        if (!g_cs_qpc_init) {
+            QueryPerformanceFrequency(&g_cs_qpc_freq);
+            QueryPerformanceCounter(&g_cs_last_qpc);
+            g_cs_qpc_init = true;
+        }
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        float dt = (g_cs_qpc_freq.QuadPart > 0)
+                       ? static_cast<float>(now_qpc.QuadPart - g_cs_last_qpc.QuadPart) /
+                             static_cast<float>(g_cs_qpc_freq.QuadPart)
+                       : 0.0f;
+        g_cs_last_qpc = now_qpc;
+        if (dt < 0.0f) dt = 0.0f;
+        if (dt > 0.1f) dt = 0.1f;
+
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_cs.active && g_cs.playing && g_cs.loaded_seq.num_frames > 1) {
+            const float max_f = static_cast<float>(g_cs.loaded_seq.num_frames - 1);
+            float fps = (g_cs.loaded_seq.length > 1e-3f) ? (max_f / g_cs.loaded_seq.length) : 30.0f;
+            fps = clampf(fps, 1.0f, 120.0f);
+            g_cs.frame += dt * fps * g_cs.speed;
+            if (g_cs.frame >= max_f) {
+                if (g_cs.loop) {
+                    g_cs.frame = fmodf(g_cs.frame, max_f);
+                } else {
+                    g_cs.frame = max_f;
+                    g_cs.playing = false;
+                }
+            } else if (g_cs.frame < 0.0f) {
+                g_cs.frame = 0.0f;
+            }
+            dirty = true;
+        }
+    } else {
+        g_cs_qpc_init = false;
+    }
 
     bool head_look_active = false;
     if (rig_ok && params.head_look_at_camera && cam_loc) {
@@ -1596,6 +1950,9 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
                                   head_look_active, g_head_look_yaw, g_head_look_pitch);
     } else {
         g_eval.active = false;
+        g_eval.body_pose_active = false;
+        g_eval.char_yaw_active = false;
+        g_eval.body_bones.clear();
         g_eval.face_active = false;
         g_eval.head_active = false;
     }
@@ -1639,9 +1996,13 @@ void face_reset_overrides()
     std::lock_guard<std::mutex> lk(ue3::g_mu);
     const FaceExpression keep_expr = ue3::g_params.expression;
     const float keep_int = ue3::g_params.expression_intensity;
+    const int32_t keep_body = ue3::g_params.body_pose_idx;
+    const float keep_yaw = ue3::g_params.char_yaw_deg;
     ue3::g_params = FaceParams{};
     ue3::g_params.expression = keep_expr;
     ue3::g_params.expression_intensity = keep_int;
+    ue3::g_params.body_pose_idx = keep_body;
+    ue3::g_params.char_yaw_deg = keep_yaw;
     ue3::g_params_gen.fetch_add(1, std::memory_order_release);
 }
 
@@ -1662,7 +2023,9 @@ void face_init(const wchar_t* exe_dir, bool editor_enabled)
 {
     ue3::g_editor_enabled.store(editor_enabled, std::memory_order_release);
     std::lock_guard<std::mutex> lk(ue3::g_mu);
-    ue3::g_overrides_path = std::wstring(exe_dir && exe_dir[0] ? exe_dir : L".") + L"\\dod3_face_overrides.ini";
+    const std::wstring base_dir = (exe_dir && exe_dir[0]) ? exe_dir : L".";
+    ue3::g_overrides_path = base_dir + L"\\dod3_face_overrides.ini";
+    ue3::g_poses_path = base_dir + L"\\dod3_poses.ini";
     std::string err;
     if (facefx::load_overrides_ini(ue3::g_overrides_path.c_str(), ue3::g_overrides, &err)) {
         log_printf("[ue3/face] Loaded %zu pose override(s) from dod3_face_overrides.ini (editor=%d)",
@@ -1670,6 +2033,439 @@ void face_init(const wchar_t* exe_dir, bool editor_enabled)
     } else if (editor_enabled) {
         log_printf("[ue3/face] Face Expression Editor enabled (no dod3_face_overrides.ini yet)");
     }
+    if (ue3::load_body_poses_ini_locked()) {
+        log_printf("[ue3/face] Loaded %zu full-body pose(s) from dod3_poses.ini", ue3::g_body_poses.size());
+    }
+}
+
+int face_body_pose_count()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    const char* ckey = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)].key;
+    int cnt = 0;
+    for (const auto& def : ue3::g_body_poses) {
+        if (_stricmp(def.char_key.c_str(), ckey) == 0 || _stricmp(def.char_key.c_str(), "All") == 0) cnt++;
+    }
+    return cnt;
+}
+
+bool face_body_pose_name(int index, char* out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return false;
+    out[0] = '\0';
+    if (index < 0) return false;
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    const char* ckey = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)].key;
+    int match_i = 0;
+    for (const auto& def : ue3::g_body_poses) {
+        if (_stricmp(def.char_key.c_str(), ckey) != 0 && _stricmp(def.char_key.c_str(), "All") != 0) continue;
+        if (match_i == index) {
+            snprintf(out, out_sz, "%s", def.name.c_str());
+            return true;
+        }
+        match_i++;
+    }
+    return false;
+}
+
+int face_reload_body_poses()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::load_body_poses_ini_locked();
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    log_printf("[ue3/face] Reloaded %zu full-body pose(s) from dod3_poses.ini", ue3::g_body_poses.size());
+    return static_cast<int>(ue3::g_body_poses.size());
+}
+
+void face_cutscene_rescan()
+{
+    ue3::ensure_game_root();
+    std::string ckey;
+    std::wstring root;
+    {
+        std::lock_guard<std::mutex> lk(ue3::g_mu);
+        ckey = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)].key;
+        root = ue3::g_game_root;
+    }
+
+    std::vector<cutscene::AnimSetRef> found;
+    if (!root.empty() && !ckey.empty() && _stricmp(ckey.c_str(), "Unknown") != 0) {
+        cutscene::scan_character_animsets(root.c_str(), ckey.c_str(), found);
+    }
+
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.clear_loaded();
+    ue3::g_cs.scanned = true;
+    ue3::g_cs.scanned_char_key = ckey;
+    ue3::g_cs.animsets = std::move(found);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "Found %zu cutscene AnimSet(s) for %s", ue3::g_cs.animsets.size(), ckey.c_str());
+    ue3::g_cs.status_msg = buf;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    log_printf("[ue3/face] %s", buf);
+}
+
+void face_cutscene_ensure_scanned()
+{
+    bool need = false;
+    {
+        std::lock_guard<std::mutex> lk(ue3::g_mu);
+        const char* ckey = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)].key;
+        if (!ue3::g_cs.scanned || _stricmp(ue3::g_cs.scanned_char_key.c_str(), ckey) != 0) {
+            need = true;
+        }
+    }
+    if (need) face_cutscene_rescan();
+}
+
+CutscenePlayerStatus face_cutscene_get_status()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    CutscenePlayerStatus s{};
+    s.scanned = ue3::g_cs.scanned;
+    s.active = ue3::g_cs.active;
+    s.playing = ue3::g_cs.playing;
+    s.loop = ue3::g_cs.loop;
+    s.mode = ue3::g_cs.mode;
+    s.animset_count = static_cast<int>(ue3::g_cs.animsets.size());
+    s.selected_animset = ue3::g_cs.selected_animset;
+    s.seq_count = static_cast<int>(ue3::g_cs.cur_animset.sequences.size());
+    s.selected_seq = ue3::g_cs.selected_seq;
+    s.num_frames = ue3::g_cs.loaded_seq.num_frames;
+    s.frame = ue3::g_cs.frame;
+    s.length = ue3::g_cs.loaded_seq.length;
+    s.speed = ue3::g_cs.speed;
+    snprintf(s.char_key, sizeof(s.char_key), "%s", ue3::g_cs.scanned_char_key.c_str());
+    if (ue3::g_cs.selected_animset >= 0 &&
+        static_cast<size_t>(ue3::g_cs.selected_animset) < ue3::g_cs.animsets.size()) {
+        const auto& a = ue3::g_cs.animsets[static_cast<size_t>(ue3::g_cs.selected_animset)];
+        snprintf(s.animset_label, sizeof(s.animset_label), "%s  (%s)", a.map_name.c_str(), a.animset_name.c_str());
+    }
+    snprintf(s.seq_name, sizeof(s.seq_name), "%s", ue3::g_cs.loaded_seq.seq_name.c_str());
+    snprintf(s.status_msg, sizeof(s.status_msg), "%s", ue3::g_cs.status_msg.c_str());
+    return s;
+}
+
+bool face_cutscene_animset_label(int index, char* out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return false;
+    out[0] = '\0';
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (index < 0 || static_cast<size_t>(index) >= ue3::g_cs.animsets.size()) return false;
+    const auto& a = ue3::g_cs.animsets[static_cast<size_t>(index)];
+    snprintf(out, out_sz, "%s  (%s)", a.map_name.c_str(), a.animset_name.c_str());
+    return true;
+}
+
+bool face_cutscene_seq_label(int index, char* out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return false;
+    out[0] = '\0';
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (index < 0 || static_cast<size_t>(index) >= ue3::g_cs.cur_animset.sequences.size()) return false;
+    const auto& seq = ue3::g_cs.cur_animset.sequences[static_cast<size_t>(index)];
+    snprintf(out, out_sz, "%s  (%df, %.1fs)%s", seq.name.c_str(), seq.num_frames, (double)seq.length,
+             seq.has_facial_anim ? " [Face]" : "");
+    return true;
+}
+
+bool face_cutscene_select_animset(int index)
+{
+    cutscene::AnimSetRef ref{};
+    {
+        std::lock_guard<std::mutex> lk(ue3::g_mu);
+        if (index < 0 || static_cast<size_t>(index) >= ue3::g_cs.animsets.size()) return false;
+        ref = ue3::g_cs.animsets[static_cast<size_t>(index)];
+    }
+
+    cutscene::AnimSetData data{};
+    std::string err;
+    if (!cutscene::load_animset_data(ref, data, &err)) {
+        std::lock_guard<std::mutex> lk(ue3::g_mu);
+        ue3::g_cs.status_msg = "Load AnimSet failed: " + err;
+        return false;
+    }
+
+    // Automatically load the first sequence with facial animation (or 0 if none)
+    int pick_idx = 0;
+    for (size_t i = 0; i < data.sequences.size(); i++) {
+        if (data.sequences[i].has_facial_anim) {
+            pick_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    cutscene::LoadedSeq first_seq{};
+    bool has_first = false;
+    if (!data.sequences.empty()) {
+        has_first = cutscene::load_anim_sequence(data, pick_idx, first_seq, &err);
+    }
+
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.selected_animset = index;
+    ue3::g_cs.cur_animset = std::move(data);
+    if (has_first) {
+        ue3::g_cs.selected_seq = pick_idx;
+        ue3::g_cs.loaded_seq = std::move(first_seq);
+        ue3::g_cs.frame = 0.0f;
+        ue3::g_cs.active = true;
+        ue3::g_cs.playing = false;
+        ue3::g_cs.status_msg = "Loaded " + ue3::g_cs.loaded_seq.seq_name + " (" +
+                               std::to_string(ue3::g_cs.loaded_seq.animated_facial_bones) + " facial tracks)";
+        log_printf("[ue3/face] Cutscene seq '%s': frames=%d anim_facial=%d demo_mcenter=%.2f rig_mcenter=%.2f rot96=%d",
+                   ue3::g_cs.loaded_seq.seq_name.c_str(), ue3::g_cs.loaded_seq.num_frames,
+                   ue3::g_cs.loaded_seq.animated_facial_bones, (double)ue3::g_cs.loaded_seq.demo_mcenter_len,
+                   (double)ue3::g_rig.mcenter_len, ue3::g_cs.loaded_seq.rot_is_float96 ? 1 : 0);
+    } else {
+        ue3::g_cs.selected_seq = -1;
+        ue3::g_cs.loaded_seq = cutscene::LoadedSeq{};
+        ue3::g_cs.active = false;
+        ue3::g_cs.playing = false;
+        ue3::g_cs.status_msg = "Loaded AnimSet (" + std::to_string(ue3::g_cs.cur_animset.sequences.size()) + " cuts)";
+    }
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool face_cutscene_select_seq(int index)
+{
+    cutscene::AnimSetData copy_as{};
+    {
+        std::lock_guard<std::mutex> lk(ue3::g_mu);
+        if (index < 0 || static_cast<size_t>(index) >= ue3::g_cs.cur_animset.sequences.size()) return false;
+        copy_as = ue3::g_cs.cur_animset;
+    }
+
+    cutscene::LoadedSeq seq{};
+    std::string err;
+    if (!cutscene::load_anim_sequence(copy_as, index, seq, &err)) {
+        std::lock_guard<std::mutex> lk(ue3::g_mu);
+        ue3::g_cs.status_msg = "Load sequence failed: " + err;
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.selected_seq = index;
+    ue3::g_cs.loaded_seq = std::move(seq);
+    ue3::g_cs.frame = 0.0f;
+    ue3::g_cs.active = true;
+    ue3::g_cs.status_msg = "Loaded " + ue3::g_cs.loaded_seq.seq_name + " (" +
+                           std::to_string(ue3::g_cs.loaded_seq.animated_facial_bones) + " facial tracks)";
+    log_printf("[ue3/face] Cutscene seq '%s': frames=%d anim_facial=%d demo_mcenter=%.2f rig_mcenter=%.2f rot96=%d",
+               ue3::g_cs.loaded_seq.seq_name.c_str(), ue3::g_cs.loaded_seq.num_frames,
+               ue3::g_cs.loaded_seq.animated_facial_bones, (double)ue3::g_cs.loaded_seq.demo_mcenter_len,
+               (double)ue3::g_rig.mcenter_len, ue3::g_cs.loaded_seq.rot_is_float96 ? 1 : 0);
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void face_cutscene_set_active(bool active)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_cs.loaded_seq.track_bones.empty()) active = false;
+    ue3::g_cs.active = active;
+    if (!active) ue3::g_cs.playing = false;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_cutscene_set_playing(bool playing)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_cs.loaded_seq.track_bones.empty()) return;
+    if (playing) {
+        ue3::g_cs.active = true;
+        const float max_f = static_cast<float>(ue3::g_cs.loaded_seq.num_frames > 1 ? ue3::g_cs.loaded_seq.num_frames - 1 : 0);
+        if (ue3::g_cs.frame >= max_f - 0.01f) ue3::g_cs.frame = 0.0f;
+    }
+    ue3::g_cs.playing = playing;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_cutscene_set_loop(bool loop)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.loop = loop;
+}
+
+void face_cutscene_set_speed(float speed)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.speed = ue3::clampf(speed, 0.05f, 3.0f);
+}
+
+void face_cutscene_set_frame(float frame)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_cs.loaded_seq.track_bones.empty()) return;
+    const float max_f = static_cast<float>(ue3::g_cs.loaded_seq.num_frames > 1 ? ue3::g_cs.loaded_seq.num_frames - 1 : 0);
+    ue3::g_cs.frame = ue3::clampf(frame, 0.0f, max_f);
+    ue3::g_cs.active = true;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_cutscene_step_frame(float delta)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_cs.loaded_seq.track_bones.empty()) return;
+    const float max_f = static_cast<float>(ue3::g_cs.loaded_seq.num_frames > 1 ? ue3::g_cs.loaded_seq.num_frames - 1 : 0);
+    ue3::g_cs.playing = false;
+    ue3::g_cs.active = true;
+    ue3::g_cs.frame = ue3::clampf(ue3::g_cs.frame + delta, 0.0f, max_f);
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_cutscene_set_mode(CutscenePoseMode mode)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.mode = mode;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+void face_cutscene_stop()
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    ue3::g_cs.active = false;
+    ue3::g_cs.playing = false;
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+}
+
+bool face_cutscene_capture_body_pose(const char* pose_name, char* out_msg, size_t out_msg_sz)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_cs.loaded_seq.track_bones.empty()) {
+        if (out_msg && out_msg_sz) snprintf(out_msg, out_msg_sz, "No cutscene animation loaded");
+        return false;
+    }
+
+    const char* ckey = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)].key;
+    char auto_name[96];
+    if (!pose_name || !pose_name[0]) {
+        snprintf(auto_name, sizeof(auto_name), "%s_F%d", ue3::g_cs.loaded_seq.seq_name.c_str(),
+                 static_cast<int>(roundf(ue3::g_cs.frame)));
+        pose_name = auto_name;
+    }
+
+    const float scale_ratio =
+        (ue3::g_rig.mcenter_len > 1.0f && ue3::g_cs.loaded_seq.demo_mcenter_len > 1.0f)
+            ? (ue3::g_cs.loaded_seq.demo_mcenter_len / ue3::g_rig.mcenter_len)
+            : 1.0f;
+
+    std::vector<cutscene::SampledBone> sampled;
+    cutscene::sample_sequence_frame(ue3::g_cs.loaded_seq, ue3::g_cs.frame, scale_ratio,
+                                    static_cast<cutscene::SampleMode>(ue3::g_cs.mode), sampled);
+
+    ue3::BodyPoseDef def{};
+    def.char_key = ckey;
+    def.name = pose_name;
+    for (const auto& sb : sampled) {
+        if (!sb.bone_name) continue;
+        // Keep only bones present on the current playable rig
+        bool on_rig = false;
+        for (const auto& rb : ue3::g_rig.all_bones) {
+            if (_stricmp(rb.name.c_str(), sb.bone_name) == 0) {
+                on_rig = true;
+                break;
+            }
+        }
+        if (!on_rig) continue;
+
+        ue3::BodyPoseBone b{};
+        b.bone_name = sb.bone_name;
+        memcpy(b.rot, sb.rot_ue, sizeof(b.rot));
+        if (sb.has_dp) {
+            b.has_dp = true;
+            memcpy(b.dp_ue, sb.dp_ue, sizeof(b.dp_ue));
+        }
+        def.bones.push_back(std::move(b));
+    }
+
+    bool replaced = false;
+    for (auto& existing : ue3::g_body_poses) {
+        if (_stricmp(existing.char_key.c_str(), def.char_key.c_str()) == 0 &&
+            _stricmp(existing.name.c_str(), def.name.c_str()) == 0) {
+            existing = std::move(def);
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        ue3::g_body_poses.push_back(std::move(def));
+    }
+
+    const bool ok = ue3::save_body_poses_ini_locked();
+    if (out_msg && out_msg_sz) {
+        if (ok) snprintf(out_msg, out_msg_sz, "Saved [%s:%s] to dod3_poses.ini", ckey, pose_name);
+        else snprintf(out_msg, out_msg_sz, "Failed writing dod3_poses.ini");
+    }
+    return ok;
+}
+
+bool face_cutscene_capture_face_override(const char* expr_pose_name, char* out_msg, size_t out_msg_sz)
+{
+    std::lock_guard<std::mutex> lk(ue3::g_mu);
+    if (ue3::g_cs.loaded_seq.track_bones.empty() || !expr_pose_name || !expr_pose_name[0]) {
+        if (out_msg && out_msg_sz) snprintf(out_msg, out_msg_sz, "No cutscene animation loaded");
+        return false;
+    }
+
+    const char* ckey = ue3::kCharTable[static_cast<int>(ue3::g_rig.char_id)].key;
+    const float scale_ratio =
+        (ue3::g_rig.mcenter_len > 1.0f && ue3::g_cs.loaded_seq.demo_mcenter_len > 1.0f)
+            ? (ue3::g_cs.loaded_seq.demo_mcenter_len / ue3::g_rig.mcenter_len)
+            : 1.0f;
+
+    std::vector<cutscene::SampledBone> sampled;
+    cutscene::sample_sequence_frame(ue3::g_cs.loaded_seq, ue3::g_cs.frame, scale_ratio,
+                                    cutscene::SampleMode::FaceOnly, sampled);
+
+    facefx::PoseData pd{};
+    pd.name = expr_pose_name;
+    for (const auto& sb : sampled) {
+        if (!sb.bone_name) continue;
+        const int bid = facefx::find_facial_bone_id(sb.bone_name);
+        if (bid < 0 || bid >= facefx::FB_Count) continue;
+        if (!ue3::g_rig.two_eyes && facefx::is_right_eye_socket_bone(bid)) continue;
+        if (ue3::g_rig.bone_idx[bid] < 0) continue;
+
+        // Convert UE3 rot (x, y, z, w) -> FaceFX quat (w, x, -y, z)
+        float pose_fx[4] = { sb.rot_ue[3], sb.rot_ue[0], -sb.rot_ue[1], sb.rot_ue[2] };
+        ue3::qnormalize_wxyz(pose_fx);
+
+        // dq_parent_fx = conj(ref_rot_fx) * pose_fx
+        const float* ref_fx = ue3::g_rig.ref_rot_fx[bid];
+        const float ref_conj[4] = { ref_fx[0], -ref_fx[1], -ref_fx[2], -ref_fx[3] };
+        float dq[4] = {};
+        ue3::qmul_wxyz(ref_conj, pose_fx, dq);
+        ue3::qnormalize_wxyz(dq);
+        if (dq[0] < 0.0f) {
+            dq[0] = -dq[0]; dq[1] = -dq[1]; dq[2] = -dq[2]; dq[3] = -dq[3];
+        }
+
+        // Convert UE3 dp (dx, dy, dz) -> FaceFX dp (dx, -dy, dz)
+        facefx::BonePoseDelta d{};
+        d.bone_id = static_cast<uint8_t>(bid);
+        if (sb.has_dp) {
+            d.dp_fx[0] = sb.dp_ue[0];
+            d.dp_fx[1] = -sb.dp_ue[1];
+            d.dp_fx[2] = sb.dp_ue[2];
+        }
+        memcpy(d.dq_parent_fx, dq, sizeof(dq));
+
+        const float dp2 = d.dp_fx[0] * d.dp_fx[0] + d.dp_fx[1] * d.dp_fx[1] + d.dp_fx[2] * d.dp_fx[2];
+        const float sin2 = dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3];
+        if (dp2 > 1e-8f || sin2 > 1e-8f) {
+            pd.deltas.push_back(d);
+        }
+    }
+
+    ue3::g_overrides[{ ckey, expr_pose_name }] = std::move(pd);
+    std::string err;
+    const bool ok = facefx::save_overrides_ini(ue3::g_overrides_path.c_str(), ue3::g_overrides, &err);
+    ue3::g_params_gen.fetch_add(1, std::memory_order_release);
+    if (out_msg && out_msg_sz) {
+        if (ok) snprintf(out_msg, out_msg_sz, "Captured [%s:%s] to dod3_face_overrides.ini", ckey, expr_pose_name);
+        else snprintf(out_msg, out_msg_sz, "Save failed: %s", err.c_str());
+    }
+    return ok;
 }
 
 bool face_is_editor_enabled()

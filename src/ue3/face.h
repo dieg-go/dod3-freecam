@@ -71,6 +71,12 @@ struct FaceParams {
     float head_yaw = 0.0f;              // -80 (char right) .. +80 (char left)
     float head_pitch = 0.0f;            // -55 (down) .. +55 (up)
     float head_roll = 0.0f;             // -45 (tilt char right) .. +45 (tilt char left)
+
+    // Full-Body Cutscene Pose (-1 = None, 0..N-1 = index in current character's dod3_poses.ini list)
+    int32_t body_pose_idx = -1;
+
+    // Character Yaw Rotation (degrees around vertical Z axis on M_ROOT, -180 .. +180)
+    float char_yaw_deg = 0.0f;
 };
 
 struct FaceUiStatus {
@@ -105,6 +111,56 @@ void face_set_params(const FaceParams& params);
 void face_reset_overrides();
 void face_reset_all();
 FaceUiStatus face_get_status();
+
+// Full-Body Cutscene Pose API (loaded from dod3_poses.ini)
+int face_body_pose_count();
+bool face_body_pose_name(int index, char* out, size_t out_sz);
+int face_reload_body_poses();
+
+// Live Cutscene Animation Player API (reads *_SP.umap directly from CookedPCConsole)
+enum class CutscenePoseMode : int32_t {
+    FullBodyAndFace = 0,
+    BodyOnly = 1,
+    FaceOnly = 2,
+};
+
+struct CutscenePlayerStatus {
+    bool scanned = false;
+    bool active = false;
+    bool playing = false;
+    bool loop = true;
+    CutscenePoseMode mode = CutscenePoseMode::FullBodyAndFace;
+    int animset_count = 0;
+    int selected_animset = -1;
+    int seq_count = 0;
+    int selected_seq = -1;
+    int num_frames = 1;
+    float frame = 0.0f;
+    float length = 0.0f;
+    float speed = 1.0f;
+    char char_key[32] = {};
+    char animset_label[128] = {};
+    char seq_name[96] = {};
+    char status_msg[128] = {};
+};
+
+void face_cutscene_ensure_scanned();
+void face_cutscene_rescan();
+CutscenePlayerStatus face_cutscene_get_status();
+bool face_cutscene_animset_label(int index, char* out, size_t out_sz);
+bool face_cutscene_seq_label(int index, char* out, size_t out_sz);
+bool face_cutscene_select_animset(int index);
+bool face_cutscene_select_seq(int index);
+void face_cutscene_set_active(bool active);
+void face_cutscene_set_playing(bool playing);
+void face_cutscene_set_loop(bool loop);
+void face_cutscene_set_speed(float speed);
+void face_cutscene_set_frame(float frame);
+void face_cutscene_step_frame(float delta);
+void face_cutscene_set_mode(CutscenePoseMode mode);
+void face_cutscene_stop();
+bool face_cutscene_capture_body_pose(const char* pose_name, char* out_msg, size_t out_msg_sz);
+bool face_cutscene_capture_face_override(const char* expr_pose_name, char* out_msg, size_t out_msg_sz);
 
 // In-game Expression Editor API (gated behind DOD3_FACE_EDITOR=1 in dod3_freecam.ini)
 constexpr int kFaceBoneCount = 38;

@@ -657,6 +657,7 @@ struct EvalFaceState {
     bool char_yaw_active = false;
     bool face_active = false;
     bool head_active = false;
+    bool suppress_cloth_physics = false;
     bool two_eyes = false;
     float eyes_close = 0.0f;
     float char_yaw_deg = 0.0f;
@@ -705,6 +706,98 @@ bool g_animtree_morph_hooked = false;
 constexpr int kMaxMorphHookSlots = 4;
 void* g_morph_hook_targets[kMaxMorphHookSlots] = {};
 FnGetActiveMorphs g_morph_hook_origs[kMaxMorphHookSlots] = {};
+
+struct ClothOverrideState {
+    void* mesh_comp = nullptr;
+    bool active = false;
+    bool has_saved_blend = false;
+    bool has_saved_dyn_blend = false;
+    float saved_blend_weight = 0.0f;
+    float saved_dyn_blend_weight = 0.0f;
+};
+
+ClothOverrideState g_cloth_override{};
+
+bool is_valid_rig_mesh(void* mesh_comp);
+
+void safe_set_ignore_controllers(void* mesh_comp, int32_t value)
+{
+    const auto& off = offsets();
+    if (off.skel_comp_ignore_controllers_off < 0 || !is_valid_uobject(mesh_comp)) return;
+    __try {
+        memcpy(reinterpret_cast<uint8_t*>(mesh_comp) + off.skel_comp_ignore_controllers_off, &value, sizeof(value));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void safe_zero_cloth_blend_weights(void* mesh_comp)
+{
+    const auto& off = offsets();
+    if (!is_valid_uobject(mesh_comp)) return;
+    const float zero = 0.0f;
+    __try {
+        if (off.skel_comp_cloth_blend_weight_off >= 0) {
+            memcpy(reinterpret_cast<uint8_t*>(mesh_comp) + off.skel_comp_cloth_blend_weight_off, &zero, sizeof(zero));
+        }
+        if (off.skel_comp_cloth_dyn_blend_weight_off >= 0) {
+            memcpy(reinterpret_cast<uint8_t*>(mesh_comp) + off.skel_comp_cloth_dyn_blend_weight_off, &zero,
+                   sizeof(zero));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void restore_cloth_override()
+{
+    if (!g_cloth_override.active) return;
+    void* mc = g_cloth_override.mesh_comp;
+    const auto& off = offsets();
+    if (is_valid_uobject(mc)) {
+        __try {
+            if (g_cloth_override.has_saved_blend && off.skel_comp_cloth_blend_weight_off >= 0) {
+                memcpy(reinterpret_cast<uint8_t*>(mc) + off.skel_comp_cloth_blend_weight_off,
+                       &g_cloth_override.saved_blend_weight, sizeof(float));
+            }
+            if (g_cloth_override.has_saved_dyn_blend && off.skel_comp_cloth_dyn_blend_weight_off >= 0) {
+                memcpy(reinterpret_cast<uint8_t*>(mc) + off.skel_comp_cloth_dyn_blend_weight_off,
+                       &g_cloth_override.saved_dyn_blend_weight, sizeof(float));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    g_cloth_override = ClothOverrideState{};
+}
+
+void apply_cloth_override(void* mesh_comp)
+{
+    if (!is_valid_uobject(mesh_comp)) return;
+    if (g_cloth_override.active && g_cloth_override.mesh_comp != mesh_comp) {
+        restore_cloth_override();
+    }
+    const auto& off = offsets();
+    if (!g_cloth_override.active) {
+        g_cloth_override.mesh_comp = mesh_comp;
+        g_cloth_override.active = true;
+        __try {
+            if (off.skel_comp_cloth_blend_weight_off >= 0) {
+                memcpy(&g_cloth_override.saved_blend_weight,
+                       reinterpret_cast<const uint8_t*>(mesh_comp) + off.skel_comp_cloth_blend_weight_off,
+                       sizeof(float));
+                g_cloth_override.has_saved_blend = true;
+            }
+            if (off.skel_comp_cloth_dyn_blend_weight_off >= 0) {
+                memcpy(&g_cloth_override.saved_dyn_blend_weight,
+                       reinterpret_cast<const uint8_t*>(mesh_comp) + off.skel_comp_cloth_dyn_blend_weight_off,
+                       sizeof(float));
+                g_cloth_override.has_saved_dyn_blend = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_cloth_override = ClothOverrideState{};
+            return;
+        }
+    }
+    safe_zero_cloth_blend_weights(mesh_comp);
+}
 
 void reset_head_applied_quat()
 {
@@ -942,6 +1035,13 @@ void __fastcall hook_get_bone_atoms(void* anim_node, TArray<FBoneAtom>* atoms, v
     if (anim_node && anim_node == g_rig.anim_tree) {
         if (g_eval.active) {
             apply_facial_bones(atoms);
+            if (g_eval.suppress_cloth_physics && is_valid_rig_mesh(g_rig.mesh_comp)) {
+                // Skip frozen USqex03AnimSkelCtrl_Cloth / Neck SkelControls during ComposeSkeleton
+                // (UpdateSkelPose clears bIgnoreControllers back to 0 right after ComposeSkeleton)
+                // and keep PhysX cloth blend weights at 0 so capes/hair/sleeves use posed bone skinning.
+                safe_set_ignore_controllers(g_rig.mesh_comp, 1);
+                safe_zero_cloth_blend_weights(g_rig.mesh_comp);
+            }
         } else {
             reset_head_applied_quat();
         }
@@ -1701,6 +1801,10 @@ EvalFaceState build_eval_state(const FaceParams& p, bool look_active, float look
     e.face_active = !cs_owns_face &&
                     ((p.expression != FaceExpression::None) || (e.pose_count > 0) ||
                      (e.eyes_close > 1e-4f) || look_active);
+    // Suppress frozen SkelControl cloth controllers & PhysX cloth blend whenever body, yaw, or head moves
+    // (leave untouched when only facial expressions / Face-Only cutscene mode are active).
+    const bool body_moved = e.body_pose_active && !(g_cs.active && g_cs.mode == CutscenePoseMode::FaceOnly);
+    e.suppress_cloth_physics = body_moved || e.char_yaw_active || e.head_active;
     e.active = e.body_pose_active || e.char_yaw_active || e.face_active || e.head_active;
     return e;
 }
@@ -1760,6 +1864,8 @@ void face_remove_hooks()
     g_eval.active = false;
     g_eval.face_active = false;
     g_eval.head_active = false;
+    g_eval.suppress_cloth_physics = false;
+    restore_cloth_override();
     reset_head_applied_quat();
     if (g_animtree_morph_hooked && globals().anim_tree_get_active_morphs_addr) {
         MH_DisableHook(globals().anim_tree_get_active_morphs_addr);
@@ -1829,6 +1935,7 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
 
     bool rig_changed = false;
     if (mesh_comp != g_rig.mesh_comp || skel_mesh != g_rig.skel_mesh || anim_tree != g_rig.anim_tree) {
+        restore_cloth_override();
         reset_head_applied_quat();
         g_head_look_valid = false;
         if (mesh_comp && skel_mesh && anim_tree) {
@@ -1955,13 +2062,24 @@ void face_tick(void* pawn, const float cam_loc[3], bool photomode_active, bool w
         g_eval.body_bones.clear();
         g_eval.face_active = false;
         g_eval.head_active = false;
+        g_eval.suppress_cloth_physics = false;
+    }
+
+    const bool was_cloth_suppressed = g_cloth_override.active;
+    if (rig_ok && g_eval.suppress_cloth_physics) {
+        apply_cloth_override(mesh_comp);
+    } else if (g_cloth_override.active) {
+        restore_cloth_override();
+    }
+    if (was_cloth_suppressed != g_cloth_override.active) {
+        dirty = true;
     }
 
     if (photomode_active || exit_flush) {
         publish_status(look_active, head_look_active);
     }
 
-    const bool need_flush = rig_ok && dirty && (g_eval.active || g_was_active || exit_flush);
+    const bool need_flush = rig_ok && dirty && (g_eval.active || g_was_active || was_cloth_suppressed || exit_flush);
     if (need_flush && (world_frozen || exit_flush)) {
         safe_force_skel_update(mesh_comp);
     }

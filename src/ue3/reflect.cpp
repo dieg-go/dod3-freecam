@@ -230,6 +230,12 @@ void run_reflection_discovery_impl()
             g_offsets.skel_comp_anims_off = get_prop_offset(p);
         if (void* p = find_property_in_struct(cls_smc, "MorphSets"))
             g_offsets.skel_comp_morph_sets_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_smc, "bIgnoreControllers"))
+            g_offsets.skel_comp_ignore_controllers_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_smc, "ClothBlendWeight"))
+            g_offsets.skel_comp_cloth_blend_weight_off = get_prop_offset(p);
+        if (void* p = find_property_in_struct(cls_smc, "ClothDynamicBlendWeight"))
+            g_offsets.skel_comp_cloth_dyn_blend_weight_off = get_prop_offset(p);
     }
     if (void* cls_sm = find_class_by_name("SkeletalMesh")) {
         if (void* p = find_property_in_struct(cls_sm, "FaceFXAsset"))

@@ -94,9 +94,12 @@ struct ReflectedOffsets {
 
     // Pawn / SkeletalMesh / Morphs / FaceFX (for Photo Mode Face)
     int pawn_mesh_off = -1;                  // APawn::Mesh
-    int skel_comp_mesh_off = -1;             // USkeletalMeshComponent::SkeletalMesh
-    int skel_comp_anims_off = -1;            // USkeletalMeshComponent::Animations
-    int skel_comp_morph_sets_off = -1;       // USkeletalMeshComponent::MorphSets
+    int skel_comp_mesh_off = -1;                  // USkeletalMeshComponent::SkeletalMesh
+    int skel_comp_anims_off = -1;                 // USkeletalMeshComponent::Animations
+    int skel_comp_morph_sets_off = -1;            // USkeletalMeshComponent::MorphSets
+    int skel_comp_ignore_controllers_off = -1;    // USkeletalMeshComponent::bIgnoreControllers (int32, auto-cleared by UpdateSkelPose)
+    int skel_comp_cloth_blend_weight_off = -1;    // USkeletalMeshComponent::ClothBlendWeight (float)
+    int skel_comp_cloth_dyn_blend_weight_off = -1;// USkeletalMeshComponent::ClothDynamicBlendWeight (float)
     int skel_mesh_facefx_asset_off = -1;     // USkeletalMesh::FaceFXAsset
     int facefx_raw_actor_bytes_off = -1;     // UFaceFXAsset::RawFaceFXActorBytes
     int anim_tree_root_morph_nodes_off = -1; // UAnimTree::RootMorphNodes

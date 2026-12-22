@@ -40,6 +40,9 @@ add_library(dod3_freecam SHARED
     src/ue3/camera.cpp
     src/ue3/facefx_loader.cpp
     src/ue3/cutscene_anim.cpp
+    src/ue3/face_rig.cpp
+    src/ue3/face_editor.cpp
+    src/ue3/pose_player.cpp
     src/ue3/face.cpp
     src/ue3/postprocess.cpp
     src/ue3/dof.cpp

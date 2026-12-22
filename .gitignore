@@ -4,3 +4,4 @@ third_party/
 *.dll
 *.pdb
 *.log
+tools/__pycache__/

@@ -87,6 +87,54 @@ namespace dod3::ue3::face_detail
         };
     }
 
+    // Align quaternion `q` to the same hemisphere as `ref` (shortest-arc interpolation)
+    inline void qalign_hemisphere(float q[4], const float ref[4])
+    {
+        const float dot = q[0] * ref[0] + q[1] * ref[1] + q[2] * ref[2] + q[3] * ref[3];
+        if (dot < 0.0f)
+        {
+            q[0] = -q[0];
+            q[1] = -q[1];
+            q[2] = -q[2];
+            q[3] = -q[3];
+        }
+    }
+
+    // UE3 FQuat (x, y, z, w) <-> (w, x, y, z)
+    inline void ue_quat_to_wxyz(const float ue_xyzw[4], float out_wxyz[4])
+    {
+        out_wxyz[0] = ue_xyzw[3];
+        out_wxyz[1] = ue_xyzw[0];
+        out_wxyz[2] = ue_xyzw[1];
+        out_wxyz[3] = ue_xyzw[2];
+    }
+
+    inline void wxyz_to_ue_quat(const float wxyz[4], float out_ue_xyzw[4])
+    {
+        out_ue_xyzw[0] = wxyz[1];
+        out_ue_xyzw[1] = wxyz[2];
+        out_ue_xyzw[2] = wxyz[3];
+        out_ue_xyzw[3] = wxyz[0];
+    }
+
+    // UE3 FQuat (x, y, z, w) <-> FaceFX FxQuat (w, x, -y, z) via Y-reflection
+    inline void ue_quat_to_fx_wxyz(const float ue_xyzw[4], float out_fx_wxyz[4])
+    {
+        out_fx_wxyz[0] = ue_xyzw[3];
+        out_fx_wxyz[1] = ue_xyzw[0];
+        out_fx_wxyz[2] = -ue_xyzw[1];
+        out_fx_wxyz[3] = ue_xyzw[2];
+        qnormalize_wxyz(out_fx_wxyz);
+    }
+
+    inline void fx_wxyz_to_ue_quat(const float fx_wxyz[4], float out_ue_xyzw[4])
+    {
+        out_ue_xyzw[0] = fx_wxyz[1];
+        out_ue_xyzw[1] = -fx_wxyz[2];
+        out_ue_xyzw[2] = fx_wxyz[3];
+        out_ue_xyzw[3] = fx_wxyz[0];
+    }
+
     // ============================================================================
     // Playable character identification & rig state
     // ============================================================================

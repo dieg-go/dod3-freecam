@@ -213,16 +213,68 @@ namespace dod3
             using FnGetActiveMorphs = void(__fastcall *)(void *obj, TArray<FActiveMorph> *out_morphs);
             using FnMallocRealloc = void *(__fastcall *)(void *fmalloc, void *original, size_t count, uint32_t alignment);
 
-            constexpr int kMaxBoneHookSlots = 8;
-            void *g_bone_hook_targets[kMaxBoneHookSlots] = {};
-            FnGetBoneAtoms g_bone_hook_origs[kMaxBoneHookSlots] = {};
+            template <typename Fn, int MaxSlots>
+            struct VtableHookPool
+            {
+                void *targets[MaxSlots] = {};
+                Fn origs[MaxSlots] = {};
+
+                void ensure_hooked(void *obj, int vtoff, void *(*get_detour)(int), const char *label)
+                {
+                    if (!ptr_plausible(obj) || vtoff <= 0)
+                        return;
+
+                    void **vtbl = nullptr;
+                    memcpy(&vtbl, obj, sizeof(vtbl));
+                    if (!ptr_plausible(vtbl))
+                        return;
+                    void *fn = vtbl[vtoff / sizeof(void *)];
+                    if (!in_text_section(fn))
+                        return;
+
+                    for (int i = 0; i < MaxSlots; i++)
+                    {
+                        if (targets[i] == fn)
+                            return;
+                    }
+                    for (int i = 0; i < MaxSlots; i++)
+                    {
+                        if (targets[i] == nullptr)
+                        {
+                            void *detour = get_detour(i);
+                            if (MH_CreateHook(fn, detour, reinterpret_cast<void **>(&origs[i])) == MH_OK &&
+                                MH_EnableHook(fn) == MH_OK)
+                            {
+                                targets[i] = fn;
+                                log_printf("[ue3/face] Hooked %s at %p (slot %d)", label, fn, i);
+                            }
+                            else
+                            {
+                                log_printf("[ue3/face] Warning: Failed to hook %s at %p", label, fn);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                void disable_all()
+                {
+                    for (int i = 0; i < MaxSlots; i++)
+                    {
+                        if (targets[i])
+                        {
+                            MH_DisableHook(targets[i]);
+                            targets[i] = nullptr;
+                        }
+                    }
+                }
+            };
+
+            VtableHookPool<FnGetBoneAtoms, 8> g_bone_hooks;
+            VtableHookPool<FnGetActiveMorphs, 4> g_morph_hooks;
 
             FnGetActiveMorphs g_orig_animtree_get_active_morphs = nullptr;
             bool g_animtree_morph_hooked = false;
-
-            constexpr int kMaxMorphHookSlots = 4;
-            void *g_morph_hook_targets[kMaxMorphHookSlots] = {};
-            FnGetActiveMorphs g_morph_hook_origs[kMaxMorphHookSlots] = {};
 
             struct ClothOverrideState
             {
@@ -359,8 +411,8 @@ namespace dod3
                 build_head_delta_quat_wxyz(g_eval.head_yaw_deg, g_eval.head_pitch_deg, g_eval.head_roll_deg, q_delta);
 
                 FBoneAtom &atom = atoms->Data[idx];
-                // FBoneAtom::rot is UE3 FQuat (x, y, z, w) -> convert to (w, x, y, z)
-                float q_anim[4] = {atom.rot[3], atom.rot[0], atom.rot[1], atom.rot[2]};
+                float q_anim[4] = {};
+                ue_quat_to_wxyz(atom.rot, q_anim);
                 qnormalize_wxyz(q_anim);
 
                 // Row-vector UE3 convention: M(q_anim * q_delta) = M(q_delta) * M(q_anim),
@@ -368,21 +420,8 @@ namespace dod3
                 float q_final[4] = {};
                 qmul_wxyz(q_anim, q_delta, q_final);
                 qnormalize_wxyz(q_final);
-
-                const float dot = q_final[0] * q_anim[0] + q_final[1] * q_anim[1] +
-                                  q_final[2] * q_anim[2] + q_final[3] * q_anim[3];
-                if (dot < 0.0f)
-                {
-                    q_final[0] = -q_final[0];
-                    q_final[1] = -q_final[1];
-                    q_final[2] = -q_final[2];
-                    q_final[3] = -q_final[3];
-                }
-
-                atom.rot[0] = q_final[1];
-                atom.rot[1] = q_final[2];
-                atom.rot[2] = q_final[3];
-                atom.rot[3] = q_final[0];
+                qalign_hemisphere(q_final, q_anim);
+                wxyz_to_ue_quat(q_final, atom.rot);
 
                 memcpy(g_head_applied_q, q_delta, sizeof(g_head_applied_q));
             }
@@ -420,7 +459,8 @@ namespace dod3
                 const float q_yaw_z[4] = {cosf(half), 0.0f, 0.0f, sinf(half)};
 
                 FBoneAtom &atom = atoms->Data[idx];
-                float q_root[4] = {atom.rot[3], atom.rot[0], atom.rot[1], atom.rot[2]};
+                float q_root[4] = {};
+                ue_quat_to_wxyz(atom.rot, q_root);
                 qnormalize_wxyz(q_root);
 
                 // UE3 row-vector convention: M(q_yaw_z * q_root) = M(q_root) * M(q_yaw_z),
@@ -428,21 +468,8 @@ namespace dod3
                 float q_final[4] = {};
                 qmul_wxyz(q_yaw_z, q_root, q_final);
                 qnormalize_wxyz(q_final);
-
-                const float dot = q_final[0] * q_root[0] + q_final[1] * q_root[1] +
-                                  q_final[2] * q_root[2] + q_final[3] * q_root[3];
-                if (dot < 0.0f)
-                {
-                    q_final[0] = -q_final[0];
-                    q_final[1] = -q_final[1];
-                    q_final[2] = -q_final[2];
-                    q_final[3] = -q_final[3];
-                }
-
-                atom.rot[0] = q_final[1];
-                atom.rot[1] = q_final[2];
-                atom.rot[2] = q_final[3];
-                atom.rot[3] = q_final[0];
+                qalign_hemisphere(q_final, q_root);
+                wxyz_to_ue_quat(q_final, atom.rot);
             }
 
             void write_facial_bone_atom(TArray<FBoneAtom> *atoms, int b, const float dp_fx[3], const float dq_fx[4])
@@ -460,22 +487,11 @@ namespace dod3
                 qmul_wxyz(g_rig.ref_rot_fx[b], dq_fx, final_fx);
                 qnormalize_wxyz(final_fx);
 
-                // Convert FaceFX (w, x, y, z) -> UE3 FQuat (x, y, z, w) via Y-reflection: (fx.x, -fx.y, fx.z, fx.w)
-                float ue_q[4] = {final_fx[1], -final_fx[2], final_fx[3], final_fx[0]};
-                const float dot = ue_q[0] * g_rig.ref_rot_ue[b][0] + ue_q[1] * g_rig.ref_rot_ue[b][1] +
-                                  ue_q[2] * g_rig.ref_rot_ue[b][2] + ue_q[3] * g_rig.ref_rot_ue[b][3];
-                if (dot < 0.0f)
-                {
-                    ue_q[0] = -ue_q[0];
-                    ue_q[1] = -ue_q[1];
-                    ue_q[2] = -ue_q[2];
-                    ue_q[3] = -ue_q[3];
-                }
-
-                atom.rot[0] = ue_q[0];
-                atom.rot[1] = ue_q[1];
-                atom.rot[2] = ue_q[2];
-                atom.rot[3] = ue_q[3];
+                // Convert FaceFX (w, x, y, z) -> UE3 FQuat (x, y, z, w) via Y-reflection
+                float ue_q[4] = {};
+                fx_wxyz_to_ue_quat(final_fx, ue_q);
+                qalign_hemisphere(ue_q, g_rig.ref_rot_ue[b]);
+                memcpy(atom.rot, ue_q, sizeof(atom.rot));
 
                 // Convert FaceFX translation delta -> UE3 via Y-reflection: (dx, -dy, dz)
                 atom.trans[0] = g_rig.ref_pos_ue[b][0] + dp_fx[0];
@@ -588,7 +604,7 @@ namespace dod3
             void __fastcall hook_get_bone_atoms(void *anim_node, TArray<FBoneAtom> *atoms, void *required_bones,
                                                 void *out_root_motion, void *b_has_root_motion, void *out_curve)
             {
-                g_bone_hook_origs[Slot](anim_node, atoms, required_bones, out_root_motion, b_has_root_motion, out_curve);
+                g_bone_hooks.origs[Slot](anim_node, atoms, required_bones, out_root_motion, b_has_root_motion, out_curve);
                 if (anim_node && anim_node == g_rig.anim_tree)
                 {
                     if (g_eval.active)
@@ -647,7 +663,7 @@ namespace dod3
             template <int Slot>
             void __fastcall hook_morph_node_get_active_morphs(void *morph_node, TArray<FActiveMorph> *out_morphs)
             {
-                g_morph_hook_origs[Slot](morph_node, out_morphs);
+                g_morph_hooks.origs[Slot](morph_node, out_morphs);
                 if (g_eval.face_active && morph_node && morph_node == g_rig.root_morph_node)
                 {
                     apply_facial_morphs(out_morphs);
@@ -675,11 +691,9 @@ namespace dod3
             // Look-at-camera calculations (Eyes & Head)
             // ============================================================================
 
-            bool compute_eyes_look_at_camera(void *mesh_comp, const float cam_loc[3], float &out_yaw_deg, float &out_pitch_deg)
+            bool world_point_to_head_local(void *mesh_comp, const float world_pt[3], Vec3 &out_local)
             {
-                if (!cam_loc || g_rig.head_bone_idx < 0)
-                    return false;
-                if (g_rig.bone_idx[facefx::FB_L_EYE] < 0 && g_rig.bone_idx[facefx::FB_R_EYE] < 0)
+                if (!world_pt || g_rig.head_bone_idx < 0)
                     return false;
 
                 FMatrix head_m{};
@@ -698,15 +712,26 @@ namespace dod3
                 const float hy[3] = {head_m.M[1][0] / sy, head_m.M[1][1] / sy, head_m.M[1][2] / sy};
                 const float hz[3] = {head_m.M[2][0] / sz, head_m.M[2][1] / sz, head_m.M[2][2] / sz};
 
-                const float dx = cam_loc[0] - head_m.M[3][0];
-                const float dy = cam_loc[1] - head_m.M[3][1];
-                const float dz = cam_loc[2] - head_m.M[3][2];
+                const float dx = world_pt[0] - head_m.M[3][0];
+                const float dy = world_pt[1] - head_m.M[3][1];
+                const float dz = world_pt[2] - head_m.M[3][2];
 
-                const Vec3 cam_head{
+                out_local = {
                     (dx * hx[0] + dy * hx[1] + dz * hx[2]) / sx,
                     (dx * hy[0] + dy * hy[1] + dz * hy[2]) / sy,
                     (dx * hz[0] + dy * hz[1] + dz * hz[2]) / sz,
                 };
+                return true;
+            }
+
+            bool compute_eyes_look_at_camera(void *mesh_comp, const float cam_loc[3], float &out_yaw_deg, float &out_pitch_deg)
+            {
+                if (g_rig.bone_idx[facefx::FB_L_EYE] < 0 && g_rig.bone_idx[facefx::FB_R_EYE] < 0)
+                    return false;
+
+                Vec3 cam_head{};
+                if (!world_point_to_head_local(mesh_comp, cam_loc, cam_head))
+                    return false;
 
                 // Average eye center (for flower-eye Zero, use L_EYE directly)
                 Vec3 eye_c{};
@@ -758,35 +783,10 @@ namespace dod3
 
             bool compute_head_look_at_camera(void *mesh_comp, const float cam_loc[3], float &out_yaw_deg, float &out_pitch_deg)
             {
-                if (!cam_loc || g_rig.head_bone_idx < 0)
-                    return false;
-
-                FMatrix head_m{};
-                if (!safe_get_bone_matrix(mesh_comp, g_rig.head_bone_idx, head_m))
-                    return false;
-
-                auto vlen = [](float x, float y, float z)
-                { return sqrtf(x * x + y * y + z * z); };
-                const float sx = vlen(head_m.M[0][0], head_m.M[0][1], head_m.M[0][2]);
-                const float sy = vlen(head_m.M[1][0], head_m.M[1][1], head_m.M[1][2]);
-                const float sz = vlen(head_m.M[2][0], head_m.M[2][1], head_m.M[2][2]);
-                if (sx < 1e-4f || sy < 1e-4f || sz < 1e-4f)
-                    return false;
-
-                const float hx[3] = {head_m.M[0][0] / sx, head_m.M[0][1] / sx, head_m.M[0][2] / sx};
-                const float hy[3] = {head_m.M[1][0] / sy, head_m.M[1][1] / sy, head_m.M[1][2] / sy};
-                const float hz[3] = {head_m.M[2][0] / sz, head_m.M[2][1] / sz, head_m.M[2][2] / sz};
-
-                const float dx = cam_loc[0] - head_m.M[3][0];
-                const float dy = cam_loc[1] - head_m.M[3][1];
-                const float dz = cam_loc[2] - head_m.M[3][2];
-
                 // Camera vector in the CURRENT (possibly overridden) HEAD frame
-                const Vec3 cam_head_cur{
-                    (dx * hx[0] + dy * hx[1] + dz * hx[2]) / sx,
-                    (dx * hy[0] + dy * hy[1] + dz * hy[2]) / sy,
-                    (dx * hz[0] + dy * hz[1] + dz * hz[2]) / sz,
-                };
+                Vec3 cam_head_cur{};
+                if (!world_point_to_head_local(mesh_comp, cam_loc, cam_head_cur))
+                    return false;
 
                 // Undo the last applied head delta (M_cur = M(q_applied) * M_base -> v_base = v_cur * M(q_applied))
                 // so head tracking computes against the unrotated animated HEAD frame without feedback oscillation.
@@ -1178,80 +1178,16 @@ namespace dod3
 
             void ensure_bone_atoms_hooked(void *anim_tree)
             {
-                if (!ptr_plausible(anim_tree))
-                    return;
-                const int vtoff = globals().anim_node_get_bone_atoms_vtoff;
-                if (vtoff <= 0)
-                    return;
-
-                void **vtbl = nullptr;
-                memcpy(&vtbl, anim_tree, sizeof(vtbl));
-                if (!ptr_plausible(vtbl))
-                    return;
-                void *fn = vtbl[vtoff / sizeof(void *)];
-                if (!in_text_section(fn))
-                    return;
-
-                for (int i = 0; i < kMaxBoneHookSlots; i++)
-                {
-                    if (g_bone_hook_targets[i] == fn)
-                        return;
-                }
-                for (int i = 0; i < kMaxBoneHookSlots; i++)
-                {
-                    if (g_bone_hook_targets[i] == nullptr)
-                    {
-                        void *detour = get_bone_hook_fn(i);
-                        if (MH_CreateHook(fn, detour, reinterpret_cast<void **>(&g_bone_hook_origs[i])) == MH_OK &&
-                            MH_EnableHook(fn) == MH_OK)
-                        {
-                            g_bone_hook_targets[i] = fn;
-                            log_printf("[ue3/face] Hooked AnimTree::GetBoneAtoms at %p (slot %d)", fn, i);
-                        }
-                        else
-                        {
-                            log_printf("[ue3/face] Warning: Failed to hook AnimTree::GetBoneAtoms at %p", fn);
-                        }
-                        return;
-                    }
-                }
+                g_bone_hooks.ensure_hooked(anim_tree, globals().anim_node_get_bone_atoms_vtoff,
+                                           &get_bone_hook_fn, "AnimTree::GetBoneAtoms");
             }
 
             void ensure_morph_node_hooked(void *root_morph_node)
             {
-                if (g_animtree_morph_hooked || !ptr_plausible(root_morph_node))
+                if (g_animtree_morph_hooked)
                     return;
-                const int vtoff = globals().morph_node_get_active_morphs_vtoff;
-                if (vtoff <= 0)
-                    return;
-
-                void **vtbl = nullptr;
-                memcpy(&vtbl, root_morph_node, sizeof(vtbl));
-                if (!ptr_plausible(vtbl))
-                    return;
-                void *fn = vtbl[vtoff / sizeof(void *)];
-                if (!in_text_section(fn))
-                    return;
-
-                for (int i = 0; i < kMaxMorphHookSlots; i++)
-                {
-                    if (g_morph_hook_targets[i] == fn)
-                        return;
-                }
-                for (int i = 0; i < kMaxMorphHookSlots; i++)
-                {
-                    if (g_morph_hook_targets[i] == nullptr)
-                    {
-                        void *detour = get_morph_hook_fn(i);
-                        if (MH_CreateHook(fn, detour, reinterpret_cast<void **>(&g_morph_hook_origs[i])) == MH_OK &&
-                            MH_EnableHook(fn) == MH_OK)
-                        {
-                            g_morph_hook_targets[i] = fn;
-                            log_printf("[ue3/face] Hooked MorphNode::GetActiveMorphs at %p (slot %d)", fn, i);
-                        }
-                        return;
-                    }
-                }
+                g_morph_hooks.ensure_hooked(root_morph_node, globals().morph_node_get_active_morphs_vtoff,
+                                            &get_morph_hook_fn, "MorphNode::GetActiveMorphs");
             }
 
         } // namespace face_detail
@@ -1289,22 +1225,8 @@ namespace dod3
                 MH_DisableHook(globals().anim_tree_get_active_morphs_addr);
                 g_animtree_morph_hooked = false;
             }
-            for (int i = 0; i < kMaxBoneHookSlots; i++)
-            {
-                if (g_bone_hook_targets[i])
-                {
-                    MH_DisableHook(g_bone_hook_targets[i]);
-                    g_bone_hook_targets[i] = nullptr;
-                }
-            }
-            for (int i = 0; i < kMaxMorphHookSlots; i++)
-            {
-                if (g_morph_hook_targets[i])
-                {
-                    MH_DisableHook(g_morph_hook_targets[i]);
-                    g_morph_hook_targets[i] = nullptr;
-                }
-            }
+            g_bone_hooks.disable_all();
+            g_morph_hooks.disable_all();
             clear_rig_and_snapshot();
         }
 

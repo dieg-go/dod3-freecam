@@ -324,11 +324,7 @@ namespace dod3::ue3::face_detail
                             memcpy(g_rig.ref_rot_ue[fb_id], bone_ptr + kMeshBoneOrientOff, 16);
                             memcpy(g_rig.ref_pos_ue[fb_id], bone_ptr + kMeshBonePosOff, 12);
                             // Precompute FaceFX-space rest rotation: FxQuat(w, x, -y, z)
-                            g_rig.ref_rot_fx[fb_id][0] = g_rig.ref_rot_ue[fb_id][3];
-                            g_rig.ref_rot_fx[fb_id][1] = g_rig.ref_rot_ue[fb_id][0];
-                            g_rig.ref_rot_fx[fb_id][2] = -g_rig.ref_rot_ue[fb_id][1];
-                            g_rig.ref_rot_fx[fb_id][3] = g_rig.ref_rot_ue[fb_id][2];
-                            qnormalize_wxyz(g_rig.ref_rot_fx[fb_id]);
+                            ue_quat_to_fx_wxyz(g_rig.ref_rot_ue[fb_id], g_rig.ref_rot_fx[fb_id]);
                             g_rig.facial_bones_found++;
                         }
                     }

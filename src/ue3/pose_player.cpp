@@ -897,8 +897,8 @@ namespace dod3
                 continue;
 
             // Convert UE3 rot (x, y, z, w) -> FaceFX quat (w, x, -y, z)
-            float pose_fx[4] = {sb.rot_ue[3], sb.rot_ue[0], -sb.rot_ue[1], sb.rot_ue[2]};
-            qnormalize_wxyz(pose_fx);
+            float pose_fx[4] = {};
+            ue_quat_to_fx_wxyz(sb.rot_ue, pose_fx);
 
             // dq_parent_fx = conj(ref_rot_fx) * pose_fx
             const float *ref_fx = g_rig_snap.ref_rot_fx[bid];

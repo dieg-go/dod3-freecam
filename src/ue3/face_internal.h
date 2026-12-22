@@ -18,6 +18,7 @@ namespace dod3::ue3::face_detail
     constexpr float kRadToDeg = 180.0f / kPi;
 
     constexpr int kMaxWinkTargets = 8;
+    constexpr int kMaxEvalBodyBones = 512;
 
     struct Vec3
     {
@@ -145,6 +146,7 @@ namespace dod3::ue3::face_detail
         float ref_rot_fx[facefx::FB_Count][4]; // FxQuat (w, x, y, z)
         int facial_bones_found = 0;
         float mcenter_len = 0.0f;
+        uint64_t rig_gen = 0;
         std::vector<RigBoneRef> all_bones;
 
         void *wink_targets[kMaxWinkTargets] = {};
@@ -288,11 +290,12 @@ namespace dod3::ue3::face_detail
     const facefx::PoseData *find_stock_pose_locked(const char *name, bool native_first);
 
     // Expression Editor & overrides (face_editor.cpp)
+    using PoseDeltaVisitor = void (*)(const facefx::BonePoseDelta &delta, void *user);
     void face_editor_init_locked(const std::wstring &base_dir, bool editor_enabled);
     void face_editor_on_rig_changed_locked();
-    bool face_editor_is_solo_active_locked(std::string &out_pose_name);
+    const char *face_editor_is_solo_active_locked();
     bool is_native_preferred_pose(const char *name);
-    bool resolve_pose_locked(const char *name, bool native_first, facefx::PoseData &out_pose);
+    bool visit_pose_deltas_locked(const char *name, bool native_first, PoseDeltaVisitor fn, void *user);
     bool face_editor_save_captured_override_locked(const char *char_key, const char *expr_pose_name,
                                                    facefx::PoseData &&pd, std::string *out_err);
 
@@ -300,7 +303,8 @@ namespace dod3::ue3::face_detail
     void pose_player_init_locked(const std::wstring &base_dir);
     void pose_player_on_rig_changed_locked(const char *new_char_key);
     bool pose_player_tick_playback(bool rig_ok, bool photomode_active);
-    bool pose_player_resolve_body_bones_locked(int32_t body_pose_idx, std::vector<ResolvedBodyBone> &out_bones);
+    bool pose_player_resolve_body_bones_locked(int32_t body_pose_idx,
+                                               ResolvedBodyBone *out_bones, int max_bones, int &out_count);
     bool pose_player_owns_face_locked(bool body_pose_active);
     bool pose_player_is_face_only_locked();
 

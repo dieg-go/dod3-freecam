@@ -10,6 +10,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace dod3
@@ -138,13 +139,11 @@ namespace dod3
 #pragma pack(pop)
             static_assert(sizeof(FActiveMorph) == 0x0C, "FActiveMorph must be 12 bytes");
 
-            constexpr int kMaxActivePoses = 16;
-            constexpr int kMaxActiveEyePoses = 4;
-
-            struct ActivePoseEntry
-            {
-                facefx::PoseData pose;
-                float weight = 0.0f;
+            constexpr int kEyeBoneIds[4] = {
+                facefx::FB_L_EYE,
+                facefx::FB_R_EYE,
+                facefx::FB_L_LIGHT,
+                facefx::FB_R_LIGHT,
             };
 
             struct EvalFaceState
@@ -162,12 +161,14 @@ namespace dod3
                 float head_yaw_deg = 0.0f;
                 float head_pitch_deg = 0.0f;
                 float head_roll_deg = 0.0f;
-                int pose_count = 0;
-                ActivePoseEntry poses[kMaxActivePoses] = {};
-                int eye_pose_count = 0;
-                ActivePoseEntry eye_poses[kMaxActiveEyePoses] = {};
-                std::vector<ResolvedBodyBone> body_bones;
+                float face_dp_fx[facefx::FB_Count][3] = {};
+                float face_dq_fx[facefx::FB_Count][4] = {};
+                float eye_dp_fx[4][3] = {};
+                float eye_dq_fx[4][4] = {};
+                int body_bone_count = 0;
+                ResolvedBodyBone body_bones[kMaxEvalBodyBones] = {};
             };
+            static_assert(std::is_trivially_copyable_v<EvalFaceState>, "EvalFaceState must be trivially copyable");
 
             FaceUiStatus g_status{};
             std::atomic<bool> g_req_exit_flush{false};
@@ -388,10 +389,11 @@ namespace dod3
 
             void apply_body_pose(TArray<FBoneAtom> *atoms)
             {
-                if (!g_eval.body_pose_active || g_eval.body_bones.empty())
+                if (!g_eval.body_pose_active || g_eval.body_bone_count <= 0)
                     return;
-                for (const auto &b : g_eval.body_bones)
+                for (int i = 0; i < g_eval.body_bone_count; i++)
                 {
+                    const ResolvedBodyBone &b = g_eval.body_bones[i];
                     if (b.bone_idx < 0 || b.bone_idx >= atoms->Count)
                         continue;
                     FBoneAtom &atom = atoms->Data[b.bone_idx];
@@ -485,64 +487,9 @@ namespace dod3
             {
                 if (!g_eval.eye_gaze_active)
                     return;
-
-                constexpr int kEyeBones[4] = {
-                    facefx::FB_L_EYE,
-                    facefx::FB_R_EYE,
-                    facefx::FB_L_LIGHT,
-                    facefx::FB_R_LIGHT,
-                };
-
-                float dp_accum[4][3] = {};
-                float dq_accum[4][4] = {
-                    {1.0f, 0.0f, 0.0f, 0.0f},
-                    {1.0f, 0.0f, 0.0f, 0.0f},
-                    {1.0f, 0.0f, 0.0f, 0.0f},
-                    {1.0f, 0.0f, 0.0f, 0.0f},
-                };
-
-                for (int pi = 0; pi < g_eval.eye_pose_count; pi++)
-                {
-                    const facefx::PoseData &pose = g_eval.eye_poses[pi].pose;
-                    const float w = g_eval.eye_poses[pi].weight;
-                    if (pose.deltas.empty() || w <= 1e-4f)
-                        continue;
-
-                    for (const auto &d : pose.deltas)
-                    {
-                        int slot = -1;
-                        for (int k = 0; k < 4; k++)
-                        {
-                            if (d.bone_id == kEyeBones[k])
-                            {
-                                slot = k;
-                                break;
-                            }
-                        }
-                        if (slot < 0)
-                            continue;
-                        const int b = kEyeBones[slot];
-                        if (!g_eval.two_eyes && facefx::is_right_eye_socket_bone(b))
-                            continue;
-                        if (g_rig.bone_idx[b] < 0)
-                            continue;
-
-                        dp_accum[slot][0] += w * d.dp_fx[0];
-                        dp_accum[slot][1] += w * d.dp_fx[1];
-                        dp_accum[slot][2] += w * d.dp_fx[2];
-
-                        float q_scaled[4] = {};
-                        qpow_wxyz(d.dq_parent_fx, w, q_scaled);
-                        float q_next[4] = {};
-                        qmul_wxyz(dq_accum[slot], q_scaled, q_next);
-                        qnormalize_wxyz(q_next);
-                        memcpy(dq_accum[slot], q_next, sizeof(q_next));
-                    }
-                }
-
                 for (int k = 0; k < 4; k++)
                 {
-                    write_facial_bone_atom(atoms, kEyeBones[k], dp_accum[k], dq_accum[k]);
+                    write_facial_bone_atom(atoms, kEyeBoneIds[k], g_eval.eye_dp_fx[k], g_eval.eye_dq_fx[k]);
                 }
             }
 
@@ -560,58 +507,9 @@ namespace dod3
 
                 if (g_eval.face_active)
                 {
-                    float dp_accum[facefx::FB_Count][3] = {};
-                    float dq_accum[facefx::FB_Count][4];
                     for (int b = 0; b < facefx::FB_Count; b++)
                     {
-                        dq_accum[b][0] = 1.0f;
-                        dq_accum[b][1] = dq_accum[b][2] = dq_accum[b][3] = 0.0f;
-                    }
-
-                    auto accum_pose_list = [&](const ActivePoseEntry *list, int count, bool skip_eye_bones)
-                    {
-                        for (int pi = 0; pi < count; pi++)
-                        {
-                            const facefx::PoseData &pose = list[pi].pose;
-                            const float w = list[pi].weight;
-                            if (pose.deltas.empty() || w <= 1e-4f)
-                                continue;
-
-                            for (const auto &d : pose.deltas)
-                            {
-                                const int b = d.bone_id;
-                                if (b < 0 || b >= facefx::FB_Count)
-                                    continue;
-                                if (skip_eye_bones && facefx::facial_bone_region(b) == facefx::FBR_Eyes)
-                                    continue;
-                                if (!g_eval.two_eyes && facefx::is_right_eye_socket_bone(b))
-                                    continue;
-                                if (g_rig.bone_idx[b] < 0)
-                                    continue;
-
-                                dp_accum[b][0] += w * d.dp_fx[0];
-                                dp_accum[b][1] += w * d.dp_fx[1];
-                                dp_accum[b][2] += w * d.dp_fx[2];
-
-                                float q_scaled[4] = {};
-                                qpow_wxyz(d.dq_parent_fx, w, q_scaled);
-                                float q_next[4] = {};
-                                qmul_wxyz(dq_accum[b], q_scaled, q_next);
-                                qnormalize_wxyz(q_next);
-                                memcpy(dq_accum[b], q_next, sizeof(q_next));
-                            }
-                        }
-                    };
-
-                    accum_pose_list(g_eval.poses, g_eval.pose_count, false);
-                    if (g_eval.eye_gaze_active)
-                    {
-                        accum_pose_list(g_eval.eye_poses, g_eval.eye_pose_count, true);
-                    }
-
-                    for (int b = 0; b < facefx::FB_Count; b++)
-                    {
-                        write_facial_bone_atom(atoms, b, dp_accum[b], dq_accum[b]);
+                        write_facial_bone_atom(atoms, b, g_eval.face_dp_fx[b], g_eval.face_dq_fx[b]);
                     }
                 }
 
@@ -925,37 +823,113 @@ namespace dod3
             // Build EvalFaceState from FaceParams + subsystems
             // ============================================================================
 
-            EvalFaceState build_eval_state(const FaceParams &p, bool look_active, float look_yaw, float look_pitch, bool head_look_active, float head_look_yaw, float head_look_pitch)
+            struct FaceAccumCtx
             {
-                EvalFaceState e{};
+                EvalFaceState *eval;
+                float weight;
+                bool eye_gaze_pass;
+            };
+
+            void accum_delta_cb(const facefx::BonePoseDelta &d, void *user)
+            {
+                const auto *ctx = reinterpret_cast<const FaceAccumCtx *>(user);
+                EvalFaceState &e = *ctx->eval;
+                const float w = ctx->weight;
+                const int b = d.bone_id;
+                if (b < 0 || b >= facefx::FB_Count)
+                    return;
+                if (!e.two_eyes && facefx::is_right_eye_socket_bone(b))
+                    return;
+                if (g_rig.bone_idx[b] < 0)
+                    return;
+
+                auto accum_one = [&](float dp[3], float dq[4])
+                {
+                    dp[0] += w * d.dp_fx[0];
+                    dp[1] += w * d.dp_fx[1];
+                    dp[2] += w * d.dp_fx[2];
+
+                    float q_scaled[4] = {};
+                    qpow_wxyz(d.dq_parent_fx, w, q_scaled);
+                    float q_next[4] = {};
+                    qmul_wxyz(dq, q_scaled, q_next);
+                    qnormalize_wxyz(q_next);
+                    memcpy(dq, q_next, sizeof(q_next));
+                };
+
+                if (ctx->eye_gaze_pass)
+                {
+                    // Eye bones go into eye_dp_fx/eye_dq_fx; non-eye follow-through (e.g. eyelids) layers into face_dp_fx
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (b == kEyeBoneIds[k])
+                        {
+                            accum_one(e.eye_dp_fx[k], e.eye_dq_fx[k]);
+                            return;
+                        }
+                    }
+                    accum_one(e.face_dp_fx[b], e.face_dq_fx[b]);
+                }
+                else
+                {
+                    accum_one(e.face_dp_fx[b], e.face_dq_fx[b]);
+                }
+            }
+
+            void build_eval_state(EvalFaceState &e, const FaceParams &p, bool look_active, float look_yaw, float look_pitch,
+                                  bool head_look_active, float head_look_yaw, float head_look_pitch)
+            {
+                e.active = false;
+                e.body_pose_active = false;
+                e.char_yaw_active = false;
+                e.face_active = false;
+                e.eye_gaze_active = false;
+                e.head_active = false;
+                e.suppress_cloth_physics = false;
                 e.two_eyes = g_rig.two_eyes;
                 e.eyes_close = clampf(p.eyes_close, 0.0f, 1.0f);
+                e.char_yaw_deg = 0.0f;
+                e.head_yaw_deg = 0.0f;
+                e.head_pitch_deg = 0.0f;
+                e.head_roll_deg = 0.0f;
+                e.body_bone_count = 0;
+
+                memset(e.face_dp_fx, 0, sizeof(e.face_dp_fx));
+                for (int b = 0; b < facefx::FB_Count; b++)
+                {
+                    e.face_dq_fx[b][0] = 1.0f;
+                    e.face_dq_fx[b][1] = e.face_dq_fx[b][2] = e.face_dq_fx[b][3] = 0.0f;
+                }
+                memset(e.eye_dp_fx, 0, sizeof(e.eye_dp_fx));
+                for (int k = 0; k < 4; k++)
+                {
+                    e.eye_dq_fx[k][0] = 1.0f;
+                    e.eye_dq_fx[k][1] = e.eye_dq_fx[k][2] = e.eye_dq_fx[k][3] = 0.0f;
+                }
 
                 std::lock_guard<std::mutex> lk(g_mu);
 
+                int pose_count = 0;
                 auto add_pose_name = [&](const char *name, float weight, bool native_first = false)
                 {
-                    if (!name || weight <= 1e-4f || e.pose_count >= kMaxActivePoses)
+                    if (!name || weight <= 1e-4f)
                         return;
-                    facefx::PoseData pd{};
-                    if (resolve_pose_locked(name, native_first, pd))
+                    FaceAccumCtx ctx{&e, weight, false};
+                    if (visit_pose_deltas_locked(name, native_first, &accum_delta_cb, &ctx))
                     {
-                        e.poses[e.pose_count].pose = std::move(pd);
-                        e.poses[e.pose_count].weight = weight;
-                        e.pose_count++;
+                        pose_count++;
                     }
                 };
 
                 // When the Expression Editor is open with Solo Preview enabled, preview ONLY the pose being edited.
-                std::string solo_pose;
-                if (face_editor_is_solo_active_locked(solo_pose))
+                if (const char *solo_pose = face_editor_is_solo_active_locked())
                 {
                     e.eyes_close = 0.0f;
-                    add_pose_name(solo_pose.c_str(), 1.0f, is_native_preferred_pose(solo_pose.c_str()));
+                    add_pose_name(solo_pose, 1.0f, is_native_preferred_pose(solo_pose));
                     e.face_active = true;
                     e.head_active = false;
                     e.active = true;
-                    return e;
+                    return;
                 }
 
                 const float expr_w = clampf(p.expression_intensity, 0.0f, 1.5f);
@@ -1087,15 +1061,10 @@ namespace dod3
 
                 auto add_eye_pose_name = [&](const char *name, float weight)
                 {
-                    if (!name || weight <= 1e-4f || e.eye_pose_count >= kMaxActiveEyePoses)
+                    if (!name || weight <= 1e-4f)
                         return;
-                    facefx::PoseData pd{};
-                    if (resolve_pose_locked(name, false, pd))
-                    {
-                        e.eye_poses[e.eye_pose_count].pose = std::move(pd);
-                        e.eye_poses[e.eye_pose_count].weight = weight;
-                        e.eye_pose_count++;
-                    }
+                    FaceAccumCtx ctx{&e, weight, true};
+                    visit_pose_deltas_locked(name, false, &accum_delta_cb, &ctx);
                 };
 
                 // Eye Gaze (Look at Camera + manual offset) via artist-authored FaceFX gaze poses.
@@ -1138,7 +1107,8 @@ namespace dod3
                 e.head_roll_deg = total_head_roll;
 
                 // Resolve live cutscene animation player OR saved full-body pose (g_mu already held)
-                e.body_pose_active = pose_player_resolve_body_bones_locked(p.body_pose_idx, e.body_bones);
+                e.body_pose_active = pose_player_resolve_body_bones_locked(
+                    p.body_pose_idx, e.body_bones, kMaxEvalBodyBones, e.body_bone_count);
 
                 e.char_yaw_deg = clampf(p.char_yaw_deg, -180.0f, 180.0f);
                 e.char_yaw_active = (g_rig.root_bone_idx >= 0) && (fabsf(e.char_yaw_deg) > 1e-3f);
@@ -1151,14 +1121,13 @@ namespace dod3
                 // (eye gaze still overrides FBR_Eyes bones via e.eye_gaze_active).
                 const bool cs_owns_face = pose_player_owns_face_locked(e.body_pose_active);
                 e.face_active = !cs_owns_face &&
-                                ((p.expression != FaceExpression::None) || (e.pose_count > 0) ||
+                                ((p.expression != FaceExpression::None) || (pose_count > 0) ||
                                  (e.eyes_close > 1e-4f));
                 // Suppress frozen SkelControl cloth controllers & PhysX cloth blend whenever body, yaw, or head moves
                 // (leave untouched when only facial expressions / Face-Only cutscene mode are active).
                 const bool body_moved = e.body_pose_active && !pose_player_is_face_only_locked();
                 e.suppress_cloth_physics = body_moved || e.char_yaw_active || e.head_active;
                 e.active = e.body_pose_active || e.char_yaw_active || e.face_active || e.eye_gaze_active || e.head_active;
-                return e;
             }
 
             void publish_status(bool look_active, bool head_look_active)
@@ -1495,15 +1464,15 @@ namespace dod3
 
             if (rig_ok)
             {
-                g_eval = build_eval_state(params, look_active, g_look_yaw, g_look_pitch,
-                                          head_look_active, g_head_look_yaw, g_head_look_pitch);
+                build_eval_state(g_eval, params, look_active, g_look_yaw, g_look_pitch,
+                                 head_look_active, g_head_look_yaw, g_head_look_pitch);
             }
             else
             {
                 g_eval.active = false;
                 g_eval.body_pose_active = false;
                 g_eval.char_yaw_active = false;
-                g_eval.body_bones.clear();
+                g_eval.body_bone_count = 0;
                 g_eval.face_active = false;
                 g_eval.eye_gaze_active = false;
                 g_eval.head_active = false;

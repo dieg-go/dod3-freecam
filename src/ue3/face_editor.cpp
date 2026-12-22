@@ -100,6 +100,19 @@ namespace dod3
                 return pd;
             }
 
+            // Allocation-free lookup into g_overrides (avoids std::string heap alloc for >15-char pose names)
+            const facefx::PoseData *find_override_locked(const char *ckey, const char *name)
+            {
+                if (g_overrides.empty() || !ckey || !name)
+                    return nullptr;
+                for (const auto &kv : g_overrides)
+                {
+                    if (kv.first.first == ckey && kv.first.second == name)
+                        return &kv.second;
+                }
+                return nullptr;
+            }
+
             // Caller must hold g_mu
             void load_editor_pose_locked(const char *pose_name)
             {
@@ -111,10 +124,9 @@ namespace dod3
                 const facefx::PoseData *stock = find_stock_pose_locked(g_editor.pose_name.c_str(), is_native_preferred_pose(pose_name));
                 pose_data_to_edits(stock, g_editor.stock_bones);
 
-                auto it = g_overrides.find({g_editor.char_key, g_editor.pose_name});
-                if (it != g_overrides.end())
+                if (const facefx::PoseData *ov = find_override_locked(g_editor.char_key.c_str(), g_editor.pose_name.c_str()))
                 {
-                    pose_data_to_edits(&it->second, g_editor.bones);
+                    pose_data_to_edits(ov, g_editor.bones);
                 }
                 else
                 {
@@ -155,40 +167,49 @@ namespace dod3
             }
         }
 
-        bool face_editor_is_solo_active_locked(std::string &out_pose_name)
+        const char *face_editor_is_solo_active_locked()
         {
             if (g_editor.open && g_editor.solo_preview && !g_editor.pose_name.empty())
             {
-                out_pose_name = g_editor.pose_name;
-                return true;
+                return g_editor.pose_name.c_str();
             }
-            return false;
+            return nullptr;
         }
 
         // Resolve pose with priority: 1) live editor draft, 2) saved per-character override, 3) stock FaceFX.
-        // Caller must hold g_mu.
-        bool resolve_pose_locked(const char *name, bool native_first, facefx::PoseData &out_pose)
+        // Zero heap allocations; invokes `fn` for each bone delta. Caller must hold g_mu.
+        bool visit_pose_deltas_locked(const char *name, bool native_first, PoseDeltaVisitor fn, void *user)
         {
-            if (!name || !name[0])
+            if (!name || !name[0] || !fn)
                 return false;
             const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
 
             if (g_editor.open && g_editor.char_key == ckey && _stricmp(g_editor.pose_name.c_str(), name) == 0)
             {
-                out_pose = edits_to_pose_data(name, g_editor.bones);
+                for (int i = 0; i < facefx::FB_Count; i++)
+                {
+                    if (!is_bone_nonzero(g_editor.bones[i]))
+                        continue;
+                    facefx::BonePoseDelta d{};
+                    d.bone_id = static_cast<uint8_t>(i);
+                    memcpy(d.dp_fx, g_editor.bones[i].pos, sizeof(d.dp_fx));
+                    facefx::euler_deg_to_quat_wxyz(g_editor.bones[i].rot_deg, d.dq_parent_fx);
+                    fn(d, user);
+                }
                 return true;
             }
 
-            auto it = g_overrides.find({ckey, name});
-            if (it != g_overrides.end())
+            if (const facefx::PoseData *ov = find_override_locked(ckey, name))
             {
-                out_pose = it->second;
+                for (const auto &d : ov->deltas)
+                    fn(d, user);
                 return true;
             }
 
             if (const facefx::PoseData *stock = find_stock_pose_locked(name, native_first))
             {
-                out_pose = *stock;
+                for (const auto &d : stock->deltas)
+                    fn(d, user);
                 return true;
             }
             return false;

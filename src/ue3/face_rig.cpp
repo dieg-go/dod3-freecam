@@ -31,6 +31,7 @@ namespace dod3::ue3::face_detail
 
         std::wstring g_game_root;
         std::once_flag g_game_root_once;
+        uint64_t g_rig_gen_counter = 0;
 
         bool g_demo_1eye_tried = false;
         bool g_demo_2eye_tried = false;
@@ -438,6 +439,7 @@ namespace dod3::ue3::face_detail
             log_printf("[ue3/face] Exception 0x%08X during rig scan", GetExceptionCode());
             g_rig.clear();
         }
+        g_rig.rig_gen = ++g_rig_gen_counter;
     }
 
     void safe_force_skel_update(void *mesh_comp)
@@ -498,6 +500,7 @@ namespace dod3::ue3::face_detail
     void clear_rig_and_snapshot()
     {
         g_rig.clear();
+        g_rig.rig_gen = ++g_rig_gen_counter;
         std::lock_guard<std::mutex> lk(g_mu);
         g_rig_snap.clear();
     }

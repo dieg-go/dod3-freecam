@@ -70,7 +70,85 @@ namespace dod3
 
             std::wstring g_poses_path;
             std::vector<BodyPoseDef> g_body_poses; // guarded by g_mu
+            uint64_t g_body_poses_gen = 0;         // guarded by g_mu
             CutscenePlayerState g_cs;              // guarded by g_mu
+            uint64_t g_cs_seq_gen = 0;             // guarded by g_mu
+
+            // Game-thread reusable scratch & cached bone-index maps (eliminates per-frame allocs & O(N*M) _stricmp)
+            std::vector<cutscene::SampledBone> g_sampled_scratch;
+            std::vector<int32_t> g_cs_track_to_rig;
+            uint64_t g_cs_map_seq_gen = 0;
+            uint64_t g_cs_map_rig_gen = 0;
+
+            std::vector<int32_t> g_saved_pose_to_rig;
+            int32_t g_saved_map_pose_idx = -1;
+            int32_t g_saved_map_def_idx = -1;
+            uint64_t g_saved_map_poses_gen = 0;
+            uint64_t g_saved_map_rig_gen = 0;
+
+            int32_t find_rig_bone_array_idx(const char *bone_name)
+            {
+                if (!bone_name || !bone_name[0])
+                    return -1;
+                for (size_t i = 0; i < g_rig.all_bones.size(); i++)
+                {
+                    if (_stricmp(g_rig.all_bones[i].name.c_str(), bone_name) == 0)
+                        return static_cast<int32_t>(i);
+                }
+                return -1;
+            }
+
+            void ensure_cs_bone_map_locked()
+            {
+                if (g_cs_map_seq_gen == g_cs_seq_gen && g_cs_map_rig_gen == g_rig.rig_gen &&
+                    g_cs_track_to_rig.size() == g_cs.loaded_seq.track_bones.size())
+                    return;
+
+                g_cs_track_to_rig.resize(g_cs.loaded_seq.track_bones.size());
+                for (size_t i = 0; i < g_cs.loaded_seq.track_bones.size(); i++)
+                {
+                    g_cs_track_to_rig[i] = find_rig_bone_array_idx(g_cs.loaded_seq.track_bones[i].c_str());
+                }
+                g_cs_map_seq_gen = g_cs_seq_gen;
+                g_cs_map_rig_gen = g_rig.rig_gen;
+            }
+
+            void ensure_saved_pose_map_locked(int32_t body_pose_idx)
+            {
+                if (g_saved_map_pose_idx == body_pose_idx &&
+                    g_saved_map_poses_gen == g_body_poses_gen &&
+                    g_saved_map_rig_gen == g_rig.rig_gen)
+                    return;
+
+                g_saved_pose_to_rig.clear();
+                g_saved_map_pose_idx = body_pose_idx;
+                g_saved_map_def_idx = -1;
+                g_saved_map_poses_gen = g_body_poses_gen;
+                g_saved_map_rig_gen = g_rig.rig_gen;
+
+                if (body_pose_idx < 0)
+                    return;
+
+                const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+                int match_i = 0;
+                for (size_t di = 0; di < g_body_poses.size(); di++)
+                {
+                    const auto &def = g_body_poses[di];
+                    if (_stricmp(def.char_key.c_str(), ckey) != 0 && _stricmp(def.char_key.c_str(), "All") != 0)
+                        continue;
+                    if (match_i == body_pose_idx)
+                    {
+                        g_saved_map_def_idx = static_cast<int32_t>(di);
+                        g_saved_pose_to_rig.resize(def.bones.size());
+                        for (size_t bi = 0; bi < def.bones.size(); bi++)
+                        {
+                            g_saved_pose_to_rig[bi] = find_rig_bone_array_idx(def.bones[bi].bone_name.c_str());
+                        }
+                        break;
+                    }
+                    match_i++;
+                }
+            }
 
             LARGE_INTEGER g_cs_qpc_freq{};
             LARGE_INTEGER g_cs_last_qpc{};
@@ -110,6 +188,7 @@ namespace dod3
                     fprintf(fp, "\n");
                 }
                 fclose(fp);
+                g_body_poses_gen++;
                 return true;
             }
 
@@ -186,6 +265,7 @@ namespace dod3
                     }
                 }
                 fclose(fp);
+                g_body_poses_gen++;
                 return true;
             }
 
@@ -264,84 +344,77 @@ namespace dod3
             return false;
         }
 
-        bool pose_player_resolve_body_bones_locked(int32_t body_pose_idx, std::vector<ResolvedBodyBone> &out_bones)
+        bool pose_player_resolve_body_bones_locked(int32_t body_pose_idx,
+                                                   ResolvedBodyBone *out_bones, int max_bones, int &out_count)
         {
-            out_bones.clear();
-            if (g_rig.all_bones.empty())
+            out_count = 0;
+            if (!out_bones || max_bones <= 0 || g_rig.all_bones.empty())
                 return false;
 
             if (g_cs.active && !g_cs.loaded_seq.track_bones.empty())
             {
+                ensure_cs_bone_map_locked();
+
                 const float scale_ratio =
                     (g_rig.mcenter_len > 1.0f && g_cs.loaded_seq.demo_mcenter_len > 1.0f)
                         ? (g_cs.loaded_seq.demo_mcenter_len / g_rig.mcenter_len)
                         : 1.0f;
-                std::vector<cutscene::SampledBone> sampled;
                 cutscene::sample_sequence_frame(g_cs.loaded_seq, g_cs.frame, scale_ratio,
-                                                static_cast<cutscene::SampleMode>(g_cs.mode), sampled);
-                out_bones.reserve(sampled.size());
-                for (const auto &sb : sampled)
+                                                static_cast<cutscene::SampleMode>(g_cs.mode), g_sampled_scratch);
+
+                for (const auto &sb : g_sampled_scratch)
                 {
-                    if (!sb.bone_name)
+                    if (out_count >= max_bones)
+                        break;
+                    if (sb.track_idx < 0 || static_cast<size_t>(sb.track_idx) >= g_cs_track_to_rig.size())
                         continue;
-                    for (const auto &rb : g_rig.all_bones)
+                    const int32_t rig_arr_idx = g_cs_track_to_rig[static_cast<size_t>(sb.track_idx)];
+                    if (rig_arr_idx < 0 || static_cast<size_t>(rig_arr_idx) >= g_rig.all_bones.size())
+                        continue;
+
+                    const RigBoneRef &rb = g_rig.all_bones[static_cast<size_t>(rig_arr_idx)];
+                    ResolvedBodyBone &r = out_bones[out_count++];
+                    r.bone_idx = rb.idx;
+                    memcpy(r.rot, sb.rot_ue, sizeof(r.rot));
+                    r.has_pos = sb.has_dp;
+                    if (sb.has_dp)
                     {
-                        if (_stricmp(rb.name.c_str(), sb.bone_name) == 0)
-                        {
-                            ResolvedBodyBone r{};
-                            r.bone_idx = rb.idx;
-                            memcpy(r.rot, sb.rot_ue, sizeof(r.rot));
-                            if (sb.has_dp)
-                            {
-                                r.has_pos = true;
-                                r.pos_ue[0] = rb.ref_pos_ue[0] + sb.dp_ue[0];
-                                r.pos_ue[1] = rb.ref_pos_ue[1] + sb.dp_ue[1];
-                                r.pos_ue[2] = rb.ref_pos_ue[2] + sb.dp_ue[2];
-                            }
-                            out_bones.push_back(r);
-                            break;
-                        }
+                        r.pos_ue[0] = rb.ref_pos_ue[0] + sb.dp_ue[0];
+                        r.pos_ue[1] = rb.ref_pos_ue[1] + sb.dp_ue[1];
+                        r.pos_ue[2] = rb.ref_pos_ue[2] + sb.dp_ue[2];
                     }
                 }
-                return !out_bones.empty();
+                return out_count > 0;
             }
 
             if (body_pose_idx >= 0)
             {
-                const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
-                int match_i = 0;
-                for (const auto &def : g_body_poses)
+                ensure_saved_pose_map_locked(body_pose_idx);
+                if (g_saved_map_def_idx < 0 || static_cast<size_t>(g_saved_map_def_idx) >= g_body_poses.size())
+                    return false;
+
+                const BodyPoseDef &def = g_body_poses[static_cast<size_t>(g_saved_map_def_idx)];
+                const size_t n = def.bones.size();
+                for (size_t bi = 0; bi < n && out_count < max_bones; bi++)
                 {
-                    if (_stricmp(def.char_key.c_str(), ckey) != 0 && _stricmp(def.char_key.c_str(), "All") != 0)
+                    const int32_t rig_arr_idx = g_saved_pose_to_rig[bi];
+                    if (rig_arr_idx < 0 || static_cast<size_t>(rig_arr_idx) >= g_rig.all_bones.size())
                         continue;
-                    if (match_i == body_pose_idx)
+
+                    const BodyPoseBone &bb = def.bones[bi];
+                    const RigBoneRef &rb = g_rig.all_bones[static_cast<size_t>(rig_arr_idx)];
+                    ResolvedBodyBone &r = out_bones[out_count++];
+                    r.bone_idx = rb.idx;
+                    memcpy(r.rot, bb.rot, sizeof(r.rot));
+                    r.has_pos = bb.has_dp;
+                    if (bb.has_dp)
                     {
-                        out_bones.reserve(def.bones.size());
-                        for (const auto &bb : def.bones)
-                        {
-                            for (const auto &rb : g_rig.all_bones)
-                            {
-                                if (_stricmp(rb.name.c_str(), bb.bone_name.c_str()) == 0)
-                                {
-                                    ResolvedBodyBone r{};
-                                    r.bone_idx = rb.idx;
-                                    memcpy(r.rot, bb.rot, sizeof(r.rot));
-                                    if (bb.has_dp)
-                                    {
-                                        r.has_pos = true;
-                                        r.pos_ue[0] = rb.ref_pos_ue[0] + bb.dp_ue[0];
-                                        r.pos_ue[1] = rb.ref_pos_ue[1] + bb.dp_ue[1];
-                                        r.pos_ue[2] = rb.ref_pos_ue[2] + bb.dp_ue[2];
-                                    }
-                                    out_bones.push_back(r);
-                                    break;
-                                }
-                            }
-                        }
-                        return !out_bones.empty();
+                        r.pos_ue[0] = rb.ref_pos_ue[0] + bb.dp_ue[0];
+                        r.pos_ue[1] = rb.ref_pos_ue[1] + bb.dp_ue[1];
+                        r.pos_ue[2] = rb.ref_pos_ue[2] + bb.dp_ue[2];
                     }
-                    match_i++;
                 }
+                return out_count > 0;
             }
 
             return false;
@@ -426,6 +499,7 @@ namespace dod3
 
         std::lock_guard<std::mutex> lk(g_mu);
         g_cs.clear_loaded();
+        g_cs_seq_gen++;
         g_cs.scanned = true;
         g_cs.scanned_char_key = ckey;
         g_cs.animsets = std::move(found);
@@ -551,6 +625,7 @@ namespace dod3
         std::lock_guard<std::mutex> lk(g_mu);
         g_cs.selected_animset = index;
         g_cs.cur_animset = std::move(data);
+        g_cs_seq_gen++;
         if (has_first)
         {
             g_cs.selected_seq = pick_idx;
@@ -600,6 +675,7 @@ namespace dod3
         std::lock_guard<std::mutex> lk(g_mu);
         g_cs.selected_seq = index;
         g_cs.loaded_seq = std::move(seq);
+        g_cs_seq_gen++;
         g_cs.frame = 0.0f;
         g_cs.active = true;
         g_cs.status_msg = "Loaded " + g_cs.loaded_seq.seq_name + " (" +
@@ -772,6 +848,7 @@ namespace dod3
         {
             g_body_poses.push_back(std::move(def));
         }
+        g_body_poses_gen++;
 
         const bool ok = save_body_poses_ini_locked();
         if (out_msg && out_msg_sz)

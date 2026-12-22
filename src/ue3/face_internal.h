@@ -151,8 +151,14 @@ namespace dod3::ue3::face_detail
         int wink_target_count = 0;
 
         facefx::PoseLibrary live_native_buf;
+        bool native_is_live = false;
         const facefx::PoseLibrary *demo_lib = nullptr;
-        const facefx::PoseLibrary *native_lib = nullptr;
+        const facefx::PoseLibrary *native_disk_lib = nullptr;
+
+        const facefx::PoseLibrary *native_library() const
+        {
+            return native_is_live ? &live_native_buf : native_disk_lib;
+        }
 
         void clear()
         {
@@ -182,8 +188,72 @@ namespace dod3::ue3::face_detail
             for (int i = 0; i < kMaxWinkTargets; i++)
                 wink_targets[i] = nullptr;
             live_native_buf = facefx::PoseLibrary{};
+            native_is_live = false;
             demo_lib = nullptr;
-            native_lib = nullptr;
+            native_disk_lib = nullptr;
+        }
+    };
+
+    // Thread-safe snapshot of g_rig published under g_mu for DX11 render thread & locked helpers.
+    // Contains no raw UObject pointers; safe to copy and read concurrently with game-thread rig scans.
+    struct RigSnapshot
+    {
+        bool ready = false;
+        CharId char_id = CharId::Unknown;
+        bool two_eyes = false;
+        float mcenter_len = 0.0f;
+        int bone_idx[facefx::FB_Count] = {};
+        float ref_rot_fx[facefx::FB_Count][4] = {};
+        std::vector<std::string> bone_names;
+        facefx::PoseLibrary live_native_buf;
+        bool native_is_live = false;
+        const facefx::PoseLibrary *demo_lib = nullptr;
+        const facefx::PoseLibrary *native_disk_lib = nullptr;
+
+        const facefx::PoseLibrary *native_library() const
+        {
+            return native_is_live ? &live_native_buf : native_disk_lib;
+        }
+
+        void clear()
+        {
+            ready = false;
+            char_id = CharId::Unknown;
+            two_eyes = false;
+            mcenter_len = 0.0f;
+            for (int i = 0; i < facefx::FB_Count; i++)
+            {
+                bone_idx[i] = -1;
+                ref_rot_fx[i][0] = 1.0f;
+                ref_rot_fx[i][1] = ref_rot_fx[i][2] = ref_rot_fx[i][3] = 0.0f;
+            }
+            bone_names.clear();
+            live_native_buf = facefx::PoseLibrary{};
+            native_is_live = false;
+            demo_lib = nullptr;
+            native_disk_lib = nullptr;
+        }
+
+        void copy_from(const ScannedRig &rig)
+        {
+            ready = !rig.unsupported_pawn && rig.mesh_comp != nullptr;
+            char_id = rig.char_id;
+            two_eyes = rig.two_eyes;
+            mcenter_len = rig.mcenter_len;
+            for (int i = 0; i < facefx::FB_Count; i++)
+            {
+                bone_idx[i] = rig.bone_idx[i];
+                for (int k = 0; k < 4; k++)
+                    ref_rot_fx[i][k] = rig.ref_rot_fx[i][k];
+            }
+            bone_names.clear();
+            bone_names.reserve(rig.all_bones.size());
+            for (const auto &rb : rig.all_bones)
+                bone_names.push_back(rb.name);
+            native_is_live = rig.native_is_live;
+            live_native_buf = rig.native_is_live ? rig.live_native_buf : facefx::PoseLibrary{};
+            demo_lib = rig.demo_lib;
+            native_disk_lib = rig.native_disk_lib;
         }
     };
 
@@ -199,7 +269,8 @@ namespace dod3::ue3::face_detail
     extern std::mutex g_mu;
     extern FaceParams g_params;
     extern std::atomic<uint64_t> g_params_gen;
-    extern ScannedRig g_rig;
+    extern ScannedRig g_rig;         // game thread only
+    extern RigSnapshot g_rig_snap;   // guarded by g_mu (safe for UI & game threads)
 
     // Hooks implemented in face.cpp (called by face_rig.cpp during scan)
     void ensure_bone_atoms_hooked(void *anim_tree);
@@ -209,10 +280,12 @@ namespace dod3::ue3::face_detail
     void ensure_game_root();
     const std::wstring &get_game_root();
     void safe_scan_rig(void *pawn, void *mesh_comp, void *skel_mesh, void *anim_tree);
+    void publish_rig_snapshot_locked();
+    void clear_rig_and_snapshot();
     bool is_valid_rig_mesh(void *mesh_comp);
     bool safe_get_bone_matrix(void *mesh_comp, int32_t bone_idx, FMatrix &out_m);
     void safe_force_skel_update(void *mesh_comp);
-    const facefx::PoseData *find_stock_pose(const char *name, bool native_first);
+    const facefx::PoseData *find_stock_pose_locked(const char *name, bool native_first);
 
     // Expression Editor & overrides (face_editor.cpp)
     void face_editor_init_locked(const std::wstring &base_dir, bool editor_enabled);

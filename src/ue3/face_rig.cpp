@@ -30,7 +30,7 @@ namespace dod3::ue3::face_detail
         constexpr size_t kMeshBonePosOff = 0x20;
 
         std::wstring g_game_root;
-        bool g_game_root_init = false;
+        std::once_flag g_game_root_once;
 
         bool g_demo_1eye_tried = false;
         bool g_demo_2eye_tried = false;
@@ -120,8 +120,9 @@ namespace dod3::ue3::face_detail
             }
         }
 
-        const facefx::PoseLibrary *get_native_library(CharId cid, void *skel_mesh, facefx::PoseLibrary &live_buf)
+        const facefx::PoseLibrary *get_native_library(CharId cid, void *skel_mesh, facefx::PoseLibrary &live_buf, bool &out_is_live)
         {
+            out_is_live = false;
             // Prefer the equipped SkeletalMesh's own live UFaceFXAsset in RAM if RawFaceFXActorBytes is populated
             const uint8_t *raw_data = nullptr;
             size_t raw_size = 0;
@@ -132,6 +133,7 @@ namespace dod3::ue3::face_detail
                 {
                     log_printf("[ue3/face] Parsed live UFaceFXAsset '%s' from RAM (%zu poses, 2eye_blink=%d)",
                                live_buf.actor_name.c_str(), live_buf.poses.size(), live_buf.has_right_eye_blink ? 1 : 0);
+                    out_is_live = true;
                     return &live_buf;
                 }
             }
@@ -378,8 +380,11 @@ namespace dod3::ue3::face_detail
             }
 
             // 4. Load native per-character gameplay FaceFXAsset + hybrid cutscene FaceFXAsset
-            g_rig.native_lib = get_native_library(g_rig.char_id, skel_mesh, g_rig.live_native_buf);
-            if (g_rig.native_lib && g_rig.char_id == CharId::Zero && g_rig.native_lib->has_right_eye_blink)
+            bool is_live = false;
+            const facefx::PoseLibrary *native_lib = get_native_library(g_rig.char_id, skel_mesh, g_rig.live_native_buf, is_live);
+            g_rig.native_is_live = is_live;
+            g_rig.native_disk_lib = is_live ? nullptr : native_lib;
+            if (native_lib && g_rig.char_id == CharId::Zero && native_lib->has_right_eye_blink)
             {
                 // Respect modded/two-eyed Zero meshes if their live FaceFXAsset authors Blink_Right
                 g_rig.two_eyes = true;
@@ -390,32 +395,30 @@ namespace dod3::ue3::face_detail
                        cdesc.display_name, g_rig.skel_name, g_rig.two_eyes ? "2-eye" : "1-eye",
                        g_rig.facial_bones_found, facefx::FB_Count, g_rig.wink_target_count,
                        g_rig.demo_lib ? g_rig.demo_lib->poses.size() : 0,
-                       g_rig.native_lib ? g_rig.native_lib->poses.size() : 0);
+                       native_lib ? native_lib->poses.size() : 0);
         }
 
     } // namespace
 
     void ensure_game_root()
     {
-        if (g_game_root_init)
-            return;
-        g_game_root_init = true;
-
-        wchar_t exe_path[MAX_PATH] = {};
-        if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0)
-            return;
-
-        // Strip "\Binaries\Win64\Sqex03Game.exe" -> "<game_root>\"
-        std::wstring p(exe_path);
-        for (int strip = 0; strip < 3; strip++)
-        {
-            const size_t slash = p.find_last_of(L"\\/");
-            if (slash == std::wstring::npos)
+        std::call_once(g_game_root_once, []()
+                       {
+            wchar_t exe_path[MAX_PATH] = {};
+            if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0)
                 return;
-            p.resize(slash);
-        }
-        p.push_back(L'\\');
-        g_game_root = p;
+
+            // Strip "\Binaries\Win64\Sqex03Game.exe" -> "<game_root>\"
+            std::wstring p(exe_path);
+            for (int strip = 0; strip < 3; strip++)
+            {
+                const size_t slash = p.find_last_of(L"\\/");
+                if (slash == std::wstring::npos)
+                    return;
+                p.resize(slash);
+            }
+            p.push_back(L'\\');
+            g_game_root = p; });
     }
 
     const std::wstring &get_game_root()
@@ -487,30 +490,43 @@ namespace dod3::ue3::face_detail
         }
     }
 
-    const facefx::PoseData *find_stock_pose(const char *name, bool native_first)
+    void publish_rig_snapshot_locked()
     {
+        g_rig_snap.copy_from(g_rig);
+    }
+
+    void clear_rig_and_snapshot()
+    {
+        g_rig.clear();
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_rig_snap.clear();
+    }
+
+    const facefx::PoseData *find_stock_pose_locked(const char *name, bool native_first)
+    {
+        const facefx::PoseLibrary *native_lib = g_rig_snap.native_library();
         if (native_first)
         {
-            if (g_rig.native_lib)
+            if (native_lib)
             {
-                if (const auto *p = g_rig.native_lib->find_pose(name))
+                if (const auto *p = native_lib->find_pose(name))
                     return p;
             }
-            if (g_rig.demo_lib)
+            if (g_rig_snap.demo_lib)
             {
-                if (const auto *p = g_rig.demo_lib->find_pose(name))
+                if (const auto *p = g_rig_snap.demo_lib->find_pose(name))
                     return p;
             }
             return nullptr;
         }
-        if (g_rig.demo_lib)
+        if (g_rig_snap.demo_lib)
         {
-            if (const auto *p = g_rig.demo_lib->find_pose(name))
+            if (const auto *p = g_rig_snap.demo_lib->find_pose(name))
                 return p;
         }
-        if (g_rig.native_lib)
+        if (native_lib)
         {
-            if (const auto *p = g_rig.native_lib->find_pose(name))
+            if (const auto *p = native_lib->find_pose(name))
                 return p;
         }
         return nullptr;

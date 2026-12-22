@@ -363,7 +363,7 @@ namespace dod3
     {
         using namespace ue3::face_detail;
         std::lock_guard<std::mutex> lk(g_mu);
-        const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+        const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
         int cnt = 0;
         for (const auto &def : g_body_poses)
         {
@@ -382,7 +382,7 @@ namespace dod3
         if (index < 0)
             return false;
         std::lock_guard<std::mutex> lk(g_mu);
-        const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+        const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
         int match_i = 0;
         for (const auto &def : g_body_poses)
         {
@@ -415,7 +415,7 @@ namespace dod3
         std::string ckey;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+            ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
         }
 
         std::vector<cutscene::AnimSetRef> found;
@@ -442,7 +442,7 @@ namespace dod3
         bool need = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+            const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
             if (!g_cs.scanned || _stricmp(g_cs.scanned_char_key.c_str(), ckey) != 0)
             {
                 need = true;
@@ -563,7 +563,7 @@ namespace dod3
             log_printf("[ue3/face] Cutscene seq '%s': frames=%d anim_facial=%d demo_mcenter=%.2f rig_mcenter=%.2f rot96=%d",
                        g_cs.loaded_seq.seq_name.c_str(), g_cs.loaded_seq.num_frames,
                        g_cs.loaded_seq.animated_facial_bones, (double)g_cs.loaded_seq.demo_mcenter_len,
-                       (double)g_rig.mcenter_len, g_cs.loaded_seq.rot_is_float96 ? 1 : 0);
+                       (double)g_rig_snap.mcenter_len, g_cs.loaded_seq.rot_is_float96 ? 1 : 0);
         }
         else
         {
@@ -607,7 +607,7 @@ namespace dod3
         log_printf("[ue3/face] Cutscene seq '%s': frames=%d anim_facial=%d demo_mcenter=%.2f rig_mcenter=%.2f rot96=%d",
                    g_cs.loaded_seq.seq_name.c_str(), g_cs.loaded_seq.num_frames,
                    g_cs.loaded_seq.animated_facial_bones, (double)g_cs.loaded_seq.demo_mcenter_len,
-                   (double)g_rig.mcenter_len, g_cs.loaded_seq.rot_is_float96 ? 1 : 0);
+                   (double)g_rig_snap.mcenter_len, g_cs.loaded_seq.rot_is_float96 ? 1 : 0);
         g_params_gen.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -708,7 +708,7 @@ namespace dod3
             return false;
         }
 
-        const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+        const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
         char auto_name[96];
         if (!pose_name || !pose_name[0])
         {
@@ -718,8 +718,8 @@ namespace dod3
         }
 
         const float scale_ratio =
-            (g_rig.mcenter_len > 1.0f && g_cs.loaded_seq.demo_mcenter_len > 1.0f)
-                ? (g_cs.loaded_seq.demo_mcenter_len / g_rig.mcenter_len)
+            (g_rig_snap.mcenter_len > 1.0f && g_cs.loaded_seq.demo_mcenter_len > 1.0f)
+                ? (g_cs.loaded_seq.demo_mcenter_len / g_rig_snap.mcenter_len)
                 : 1.0f;
 
         std::vector<cutscene::SampledBone> sampled;
@@ -735,9 +735,9 @@ namespace dod3
                 continue;
             // Keep only bones present on the current playable rig
             bool on_rig = false;
-            for (const auto &rb : g_rig.all_bones)
+            for (const auto &bname : g_rig_snap.bone_names)
             {
-                if (_stricmp(rb.name.c_str(), sb.bone_name) == 0)
+                if (_stricmp(bname.c_str(), sb.bone_name) == 0)
                 {
                     on_rig = true;
                     break;
@@ -795,10 +795,10 @@ namespace dod3
             return false;
         }
 
-        const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+        const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
         const float scale_ratio =
-            (g_rig.mcenter_len > 1.0f && g_cs.loaded_seq.demo_mcenter_len > 1.0f)
-                ? (g_cs.loaded_seq.demo_mcenter_len / g_rig.mcenter_len)
+            (g_rig_snap.mcenter_len > 1.0f && g_cs.loaded_seq.demo_mcenter_len > 1.0f)
+                ? (g_cs.loaded_seq.demo_mcenter_len / g_rig_snap.mcenter_len)
                 : 1.0f;
 
         std::vector<cutscene::SampledBone> sampled;
@@ -814,9 +814,9 @@ namespace dod3
             const int bid = facefx::find_facial_bone_id(sb.bone_name);
             if (bid < 0 || bid >= facefx::FB_Count)
                 continue;
-            if (!g_rig.two_eyes && facefx::is_right_eye_socket_bone(bid))
+            if (!g_rig_snap.two_eyes && facefx::is_right_eye_socket_bone(bid))
                 continue;
-            if (g_rig.bone_idx[bid] < 0)
+            if (g_rig_snap.bone_idx[bid] < 0)
                 continue;
 
             // Convert UE3 rot (x, y, z, w) -> FaceFX quat (w, x, -y, z)
@@ -824,7 +824,7 @@ namespace dod3
             qnormalize_wxyz(pose_fx);
 
             // dq_parent_fx = conj(ref_rot_fx) * pose_fx
-            const float *ref_fx = g_rig.ref_rot_fx[bid];
+            const float *ref_fx = g_rig_snap.ref_rot_fx[bid];
             const float ref_conj[4] = {ref_fx[0], -ref_fx[1], -ref_fx[2], -ref_fx[3]};
             float dq[4] = {};
             qmul_wxyz(ref_conj, pose_fx, dq);

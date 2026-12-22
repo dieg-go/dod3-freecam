@@ -112,6 +112,7 @@ namespace dod3
             FaceParams g_params{};
             std::atomic<uint64_t> g_params_gen{0};
             ScannedRig g_rig{};
+            RigSnapshot g_rig_snap{};
 
         } // namespace face_detail
 
@@ -1176,23 +1177,24 @@ namespace dod3
                 g_status.head_look_at_active = head_look_active;
                 g_status.facial_bones_found = g_rig.facial_bones_found;
                 g_status.wink_morphs_found = g_rig.wink_target_count;
+                const facefx::PoseLibrary *native_lib = g_rig.native_library();
                 g_status.demo_poses_loaded = g_rig.demo_lib ? static_cast<int>(g_rig.demo_lib->poses.size()) : 0;
-                g_status.native_poses_loaded = g_rig.native_lib ? static_cast<int>(g_rig.native_lib->poses.size()) : 0;
+                g_status.native_poses_loaded = native_lib ? static_cast<int>(native_lib->poses.size()) : 0;
 
                 snprintf(g_status.char_name, sizeof(g_status.char_name), "%s", cdesc.display_name);
                 snprintf(g_status.skel_name, sizeof(g_status.skel_name), "%s", g_rig.skel_name);
-                if (g_rig.demo_lib && g_rig.native_lib)
+                if (g_rig.demo_lib && native_lib)
                 {
                     snprintf(g_status.source_label, sizeof(g_status.source_label), "%s + %s",
-                             g_rig.native_lib->actor_name.c_str(), g_rig.demo_lib->actor_name.c_str());
+                             native_lib->actor_name.c_str(), g_rig.demo_lib->actor_name.c_str());
                 }
                 else if (g_rig.demo_lib)
                 {
                     snprintf(g_status.source_label, sizeof(g_status.source_label), "%s", g_rig.demo_lib->actor_name.c_str());
                 }
-                else if (g_rig.native_lib)
+                else if (native_lib)
                 {
-                    snprintf(g_status.source_label, sizeof(g_status.source_label), "%s", g_rig.native_lib->actor_name.c_str());
+                    snprintf(g_status.source_label, sizeof(g_status.source_label), "%s", native_lib->actor_name.c_str());
                 }
                 else
                 {
@@ -1334,7 +1336,7 @@ namespace dod3
                     g_morph_hook_targets[i] = nullptr;
                 }
             }
-            g_rig.clear();
+            clear_rig_and_snapshot();
         }
 
         void face_on_photomode_exit()
@@ -1405,9 +1407,11 @@ namespace dod3
                 if (mesh_comp && skel_mesh && anim_tree)
                 {
                     safe_scan_rig(cur_pawn, mesh_comp, skel_mesh, anim_tree);
-                    // If switching to a 1-eyed character, clear right-eye blink param; reload editor/cutscene state for new char
+                    // Publish snapshot under g_mu so UI-thread readers never race with g_rig mutations;
+                    // clear right-eye blink on 1-eyed characters and reload editor/cutscene state for new char.
                     {
                         std::lock_guard<std::mutex> lk(g_mu);
+                        publish_rig_snapshot_locked();
                         if (!g_rig.two_eyes && g_params.blink_right != 0.0f)
                         {
                             g_params.blink_right = 0.0f;
@@ -1420,7 +1424,7 @@ namespace dod3
                 }
                 else
                 {
-                    g_rig.clear();
+                    clear_rig_and_snapshot();
                 }
                 rig_changed = true;
             }
@@ -1538,7 +1542,7 @@ namespace dod3
             {
                 reset_head_applied_quat();
                 g_head_look_valid = false;
-                g_rig.clear();
+                clear_rig_and_snapshot();
             }
         }
 

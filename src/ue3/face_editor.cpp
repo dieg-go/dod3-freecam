@@ -103,12 +103,12 @@ namespace dod3
             // Caller must hold g_mu
             void load_editor_pose_locked(const char *pose_name)
             {
-                const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+                const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
                 g_editor.char_key = ckey;
                 g_editor.pose_name = pose_name ? pose_name : "";
                 g_editor.is_modified = false;
 
-                const facefx::PoseData *stock = find_stock_pose(g_editor.pose_name.c_str(), is_native_preferred_pose(pose_name));
+                const facefx::PoseData *stock = find_stock_pose_locked(g_editor.pose_name.c_str(), is_native_preferred_pose(pose_name));
                 pose_data_to_edits(stock, g_editor.stock_bones);
 
                 auto it = g_overrides.find({g_editor.char_key, g_editor.pose_name});
@@ -171,7 +171,7 @@ namespace dod3
         {
             if (!name || !name[0])
                 return false;
-            const char *ckey = kCharTable[static_cast<int>(g_rig.char_id)].key;
+            const char *ckey = kCharTable[static_cast<int>(g_rig_snap.char_id)].key;
 
             if (g_editor.open && g_editor.char_key == ckey && _stricmp(g_editor.pose_name.c_str(), name) == 0)
             {
@@ -186,7 +186,7 @@ namespace dod3
                 return true;
             }
 
-            if (const facefx::PoseData *stock = find_stock_pose(name, native_first))
+            if (const facefx::PoseData *stock = find_stock_pose_locked(name, native_first))
             {
                 out_pose = *stock;
                 return true;
@@ -256,14 +256,14 @@ namespace dod3
         using namespace ue3::face_detail;
         std::lock_guard<std::mutex> lk(g_mu);
         out = FaceEditorSnapshot{};
-        if (!g_editor.open || g_rig.unsupported_pawn || g_rig.mesh_comp == nullptr)
+        if (!g_editor.open || !g_rig_snap.ready)
             return false;
 
-        const auto &cdesc = kCharTable[static_cast<int>(g_rig.char_id)];
+        const auto &cdesc = kCharTable[static_cast<int>(g_rig_snap.char_id)];
         out.active = true;
         out.solo_preview = g_editor.solo_preview;
         out.is_modified = g_editor.is_modified;
-        out.two_eyes = g_rig.two_eyes;
+        out.two_eyes = g_rig_snap.two_eyes;
         out.has_saved_override = g_overrides.count({g_editor.char_key, g_editor.pose_name}) > 0;
         snprintf(out.char_key, sizeof(out.char_key), "%s", g_editor.char_key.c_str());
         snprintf(out.char_name, sizeof(out.char_name), "%s", cdesc.display_name);
@@ -290,7 +290,7 @@ namespace dod3
         if (mirror_lr)
         {
             const int mir = facefx::facial_bone_mirror(bone_id);
-            if (mir >= 0 && (g_rig.two_eyes || !facefx::is_right_eye_socket_bone(mir)))
+            if (mir >= 0 && (g_rig_snap.two_eyes || !facefx::is_right_eye_socket_bone(mir)))
             {
                 auto &mb = g_editor.bones[mir];
                 mb.pos[0] = -pos[0];
@@ -331,7 +331,7 @@ namespace dod3
         if (mirror_lr)
         {
             const int mir = facefx::facial_bone_mirror(bone_id);
-            if (mir >= 0 && (g_rig.two_eyes || !facefx::is_right_eye_socket_bone(mir)))
+            if (mir >= 0 && (g_rig_snap.two_eyes || !facefx::is_right_eye_socket_bone(mir)))
             {
                 apply_one(mir);
             }
@@ -354,7 +354,7 @@ namespace dod3
 
         for (int i = 0; i < facefx::FB_Count; i++)
         {
-            if (!g_rig.two_eyes && facefx::is_right_eye_socket_bone(i))
+            if (!g_rig_snap.two_eyes && facefx::is_right_eye_socket_bone(i))
                 continue;
             if (region_or_all >= 0 && facefx::facial_bone_region(i) != region_or_all)
                 continue;

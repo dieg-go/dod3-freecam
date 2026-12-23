@@ -969,8 +969,59 @@ bool locate_engine_globals()
                         break;
                     }
                 }
+
+                // Locate USkeletalMeshComponent::UpdateActiveMorphs and UpdateFaceFX inside UpdateSkelPose:
+                //   mov rcx, rsi; call UpdateActiveMorphs
+                //   test dword ptr [rsi+disp32], 0x8000 (bDisableFaceFX)
+                //   ...
+                //   mov r8d, r15d; mov rdx, rbx; mov rcx, rsi; call UpdateFaceFX
+                const uint8_t pat_fx_call[] = { 0x45, 0x8B, 0xC7, 0x48, 0x8B, 0xD3, 0x48, 0x8B, 0xCE, 0xE8 };
+                for (size_t i = 8; i + 0x50 <= 0x1200; i++) {
+                    if (usp[i] == 0xF7 && usp[i + 1] == 0x86 && usp[i + 4] == 0x00 && usp[i + 5] == 0x00 &&
+                        usp[i + 6] == 0x00 && usp[i + 7] == 0x80 && usp[i + 8] == 0x00 && usp[i + 9] == 0x00) {
+                        if (!g_globals.skel_comp_update_active_morphs_addr &&
+                            usp[i - 8] == 0x48 && usp[i - 7] == 0x8B && usp[i - 6] == 0xCE && usp[i - 5] == 0xE8) {
+                            int32_t rel = 0;
+                            memcpy(&rel, usp + i - 4, 4);
+                            const uint8_t* tgt = usp + i + rel;
+                            if (in_text_section(tgt)) {
+                                g_globals.skel_comp_update_active_morphs_addr = const_cast<uint8_t*>(tgt);
+                                log_printf("[ue3] UpdActMorphs = %p (RVA 0x%llX)", tgt,
+                                           (unsigned long long)(reinterpret_cast<uintptr_t>(tgt) - img_base));
+                                // Extract ActiveMorphs offset from `lea rdx, [r12+disp32]` (49 8D 94 24 disp32)
+                                for (size_t j = 0; j + 8 <= 0x100; j++) {
+                                    if (tgt[j] == 0x49 && tgt[j + 1] == 0x8D && tgt[j + 2] == 0x94 && tgt[j + 3] == 0x24) {
+                                        int32_t disp = 0;
+                                        memcpy(&disp, tgt + j + 4, 4);
+                                        if (disp > 0x100 && disp < 0x800) {
+                                            g_globals.skel_comp_active_morphs_off = disp;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!g_globals.skel_comp_update_facefx_addr) {
+                            for (size_t k = i + 10; k + sizeof(pat_fx_call) + 4 <= i + 0x50; k++) {
+                                if (memcmp(usp + k, pat_fx_call, sizeof(pat_fx_call)) == 0) {
+                                    int32_t rel = 0;
+                                    memcpy(&rel, usp + k + sizeof(pat_fx_call), 4);
+                                    const uint8_t* tgt = usp + k + sizeof(pat_fx_call) + 4 + rel;
+                                    if (in_text_section(tgt)) {
+                                        g_globals.skel_comp_update_facefx_addr = const_cast<uint8_t*>(tgt);
+                                        log_printf("[ue3] UpdateFaceFX = %p (RVA 0x%llX)", tgt,
+                                                   (unsigned long long)(reinterpret_cast<uintptr_t>(tgt) - img_base));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
+        if (g_globals.skel_comp_active_morphs_off < 0) g_globals.skel_comp_active_morphs_off = 0x384;
         if (g_globals.anim_node_get_bone_atoms_vtoff < 0) g_globals.anim_node_get_bone_atoms_vtoff = 0x300;
         if (g_globals.morph_node_get_active_morphs_vtoff < 0) g_globals.morph_node_get_active_morphs_vtoff = 0x290;
 

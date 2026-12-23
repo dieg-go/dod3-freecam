@@ -48,8 +48,11 @@ struct EngineGlobals {
     FnForceSkelUpdate force_skel_update = nullptr;
     FnGetBoneMatrix get_bone_matrix = nullptr;
     void* anim_tree_get_active_morphs_addr = nullptr;
+    void* skel_comp_update_active_morphs_addr = nullptr;
+    void* skel_comp_update_facefx_addr = nullptr;
     void** gmalloc_ptr = nullptr;
     int skel_mesh_ref_skeleton_off = -1;
+    int skel_comp_active_morphs_off = -1;
     int anim_node_get_bone_atoms_vtoff = -1;
     int morph_node_get_active_morphs_vtoff = -1;
 

@@ -327,6 +327,7 @@ void draw_face_tab()
 
     // 3. Blink & Wink
     ImGui::TextUnformatted("Blink & Wink");
+    if (ImGui::Checkbox("Stop Vanilla Blink", &p.stop_vanilla_blink)) changed = true;
     ImGui::BeginDisabled(!st.has_morphs);
     if (ImGui::SliderFloat("Eyes Close", &p.eyes_close, 0.0f, 1.0f, "%.2f")) changed = true;
     ImGui::EndDisabled();

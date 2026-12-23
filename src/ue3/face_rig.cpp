@@ -216,7 +216,6 @@ namespace dod3::ue3::face_detail
             get_obj_name(morph_set, set_name, sizeof(set_name));
 
             char name_buf[128];
-            char existing_buf[128];
             for (int32_t i = 0; i < targets.Count && rig.wink_target_count < kMaxWinkTargets; i++)
             {
                 void *mt = targets.Data[i];
@@ -224,14 +223,12 @@ namespace dod3::ue3::face_detail
                     continue;
                 if (!get_obj_name(mt, name_buf, sizeof(name_buf)))
                     continue;
-                if (str_icontains(name_buf, "Wink"))
+                if (str_icontains(name_buf, "Wink") || str_icontains(name_buf, "Blink"))
                 {
                     bool dup = false;
                     for (int k = 0; k < rig.wink_target_count; k++)
                     {
-                        if (rig.wink_targets[k] == mt ||
-                            (get_obj_name(rig.wink_targets[k], existing_buf, sizeof(existing_buf)) &&
-                             _stricmp(existing_buf, name_buf) == 0))
+                        if (rig.wink_targets[k] == mt)
                         {
                             dup = true;
                             break;

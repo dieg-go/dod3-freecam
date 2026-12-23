@@ -57,6 +57,7 @@ struct FaceParams {
     float mouth_intensity = 1.0f;       // 0.0 .. 1.5
 
     // Blink & Wink
+    bool stop_vanilla_blink = false;    // Suppress game's vanilla blinking animation (Wink_* morphs + eyelid bones)
     float eyes_close = 0.0f;            // 0.0 .. 1.0 (native Wink_* morph targets)
     float blink_left = 0.0f;            // 0.0 .. 1.0 (native FaceFX Blink_Left)
     float blink_right = 0.0f;           // 0.0 .. 1.0 (native FaceFX Blink_Right; 2-eyed only)

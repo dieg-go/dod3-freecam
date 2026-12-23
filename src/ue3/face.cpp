@@ -146,12 +146,24 @@ namespace dod3
                 facefx::FB_R_LIGHT,
             };
 
+            constexpr int kEyelidBoneIds[6] = {
+                facefx::FB_L_ELID,
+                facefx::FB_L_LLID,
+                facefx::FB_L_LASH,
+                facefx::FB_R_ELID,
+                facefx::FB_R_LLID,
+                facefx::FB_R_LASH,
+            };
+
             struct EvalFaceState
             {
                 bool active = false;
                 bool body_pose_active = false;
                 bool char_yaw_active = false;
                 bool face_active = false;
+                bool morphs_active = false;
+                bool suppress_eyelid_bones = false;
+                bool stop_vanilla_blink = false;
                 bool eye_gaze_active = false;
                 bool head_active = false;
                 bool suppress_cloth_physics = false;
@@ -211,6 +223,8 @@ namespace dod3
             using FnGetBoneAtoms = void(__fastcall *)(void *anim_node, TArray<FBoneAtom> *atoms, void *required_bones,
                                                       void *out_root_motion, void *b_has_root_motion, void *out_curve);
             using FnGetActiveMorphs = void(__fastcall *)(void *obj, TArray<FActiveMorph> *out_morphs);
+            using FnUpdateActiveMorphs = void(__fastcall *)(void *skel_mesh_comp);
+            using FnUpdateFaceFX = void(__fastcall *)(void *skel_mesh_comp, TArray<FBoneAtom> *atoms, int32_t b_force_update);
             using FnMallocRealloc = void *(__fastcall *)(void *fmalloc, void *original, size_t count, uint32_t alignment);
 
             template <typename Fn, int MaxSlots>
@@ -275,6 +289,10 @@ namespace dod3
 
             FnGetActiveMorphs g_orig_animtree_get_active_morphs = nullptr;
             bool g_animtree_morph_hooked = false;
+            FnUpdateActiveMorphs g_orig_update_active_morphs = nullptr;
+            bool g_update_active_morphs_hooked = false;
+            FnUpdateFaceFX g_orig_update_facefx = nullptr;
+            bool g_update_facefx_hooked = false;
 
             struct ClothOverrideState
             {
@@ -528,6 +546,14 @@ namespace dod3
                         write_facial_bone_atom(atoms, b, g_eval.face_dp_fx[b], g_eval.face_dq_fx[b]);
                     }
                 }
+                else if (g_eval.suppress_eyelid_bones)
+                {
+                    for (int k = 0; k < 6; k++)
+                    {
+                        const int b = kEyelidBoneIds[k];
+                        write_facial_bone_atom(atoms, b, g_eval.face_dp_fx[b], g_eval.face_dq_fx[b]);
+                    }
+                }
 
                 // Apply Eye Gaze last so Face tab eye position always overrides whatever the current pose has
                 apply_eye_gaze_bones(atoms);
@@ -564,7 +590,7 @@ namespace dod3
 
             void apply_facial_morphs(TArray<FActiveMorph> *out_morphs)
             {
-                if (!g_eval.face_active || !out_morphs || g_rig.wink_target_count <= 0)
+                if (!g_eval.morphs_active || !out_morphs || g_rig.wink_target_count <= 0)
                     return;
 
                 const float want = clampf(g_eval.eyes_close, 0.0f, 1.0f);
@@ -584,7 +610,6 @@ namespace dod3
                             {
                                 out_morphs->Data[i].weight = want;
                                 found = true;
-                                break;
                             }
                         }
                     }
@@ -654,17 +679,41 @@ namespace dod3
             void __fastcall hook_animtree_get_active_morphs(void *anim_tree, TArray<FActiveMorph> *out_morphs)
             {
                 g_orig_animtree_get_active_morphs(anim_tree, out_morphs);
-                if (g_eval.face_active && anim_tree && anim_tree == g_rig.anim_tree)
+                if (!g_update_active_morphs_hooked && g_eval.morphs_active && anim_tree && anim_tree == g_rig.anim_tree)
                 {
                     apply_facial_morphs(out_morphs);
                 }
+            }
+
+            void __fastcall hook_update_active_morphs(void *skel_mesh_comp)
+            {
+                g_orig_update_active_morphs(skel_mesh_comp);
+                if (g_eval.morphs_active && skel_mesh_comp && skel_mesh_comp == g_rig.mesh_comp)
+                {
+                    const int off = globals().skel_comp_active_morphs_off;
+                    if (off >= 0)
+                    {
+                        auto *active_morphs = reinterpret_cast<TArray<FActiveMorph> *>(
+                            reinterpret_cast<uint8_t *>(skel_mesh_comp) + off);
+                        apply_facial_morphs(active_morphs);
+                    }
+                }
+            }
+
+            void __fastcall hook_update_facefx(void *skel_mesh_comp, TArray<FBoneAtom> *atoms, int32_t b_force_update)
+            {
+                if (g_eval.stop_vanilla_blink && skel_mesh_comp && skel_mesh_comp == g_rig.mesh_comp)
+                {
+                    return;
+                }
+                g_orig_update_facefx(skel_mesh_comp, atoms, b_force_update);
             }
 
             template <int Slot>
             void __fastcall hook_morph_node_get_active_morphs(void *morph_node, TArray<FActiveMorph> *out_morphs)
             {
                 g_morph_hooks.origs[Slot](morph_node, out_morphs);
-                if (g_eval.face_active && morph_node && morph_node == g_rig.root_morph_node)
+                if (g_eval.morphs_active && morph_node && morph_node == g_rig.root_morph_node)
                 {
                     apply_facial_morphs(out_morphs);
                 }
@@ -883,6 +932,9 @@ namespace dod3
                 e.body_pose_active = false;
                 e.char_yaw_active = false;
                 e.face_active = false;
+                e.morphs_active = false;
+                e.suppress_eyelid_bones = false;
+                e.stop_vanilla_blink = false;
                 e.eye_gaze_active = false;
                 e.head_active = false;
                 e.suppress_cloth_physics = false;
@@ -927,6 +979,7 @@ namespace dod3
                     e.eyes_close = 0.0f;
                     add_pose_name(solo_pose, 1.0f, is_native_preferred_pose(solo_pose));
                     e.face_active = true;
+                    e.morphs_active = true;
                     e.head_active = false;
                     e.active = true;
                     return;
@@ -1123,11 +1176,19 @@ namespace dod3
                 e.face_active = !cs_owns_face &&
                                 ((p.expression != FaceExpression::None) || (pose_count > 0) ||
                                  (e.eyes_close > 1e-4f));
+                e.morphs_active = e.face_active || p.stop_vanilla_blink;
+                if (!e.face_active)
+                {
+                    e.eyes_close = 0.0f;
+                }
+                e.suppress_eyelid_bones = !cs_owns_face && !e.face_active && p.stop_vanilla_blink;
+                e.stop_vanilla_blink = p.stop_vanilla_blink;
                 // Suppress frozen SkelControl cloth controllers & PhysX cloth blend whenever body, yaw, or head moves
                 // (leave untouched when only facial expressions / Face-Only cutscene mode are active).
                 const bool body_moved = e.body_pose_active && !pose_player_is_face_only_locked();
                 e.suppress_cloth_physics = body_moved || e.char_yaw_active || e.head_active;
-                e.active = e.body_pose_active || e.char_yaw_active || e.face_active || e.eye_gaze_active || e.head_active;
+                e.active = e.body_pose_active || e.char_yaw_active || e.face_active ||
+                           e.morphs_active || e.suppress_eyelid_bones || e.eye_gaze_active || e.head_active;
             }
 
             void publish_status(bool look_active, bool head_look_active)
@@ -1184,7 +1245,7 @@ namespace dod3
 
             void ensure_morph_node_hooked(void *root_morph_node)
             {
-                if (g_animtree_morph_hooked)
+                if (g_update_active_morphs_hooked || g_animtree_morph_hooked)
                     return;
                 g_morph_hooks.ensure_hooked(root_morph_node, globals().morph_node_get_active_morphs_vtoff,
                                             &get_morph_hook_fn, "MorphNode::GetActiveMorphs");
@@ -1194,8 +1255,39 @@ namespace dod3
 
         void face_install_hooks()
         {
+            if (void *uam = globals().skel_comp_update_active_morphs_addr; uam && !g_update_active_morphs_hooked)
+            {
+                if (MH_CreateHook(uam, reinterpret_cast<void *>(&hook_update_active_morphs),
+                                  reinterpret_cast<void **>(&g_orig_update_active_morphs)) == MH_OK &&
+                    MH_EnableHook(uam) == MH_OK)
+                {
+                    g_update_active_morphs_hooked = true;
+                    log_printf("[ue3/face] Hooked USkeletalMeshComponent::UpdateActiveMorphs at %p (ActiveMorphs=+0x%X)",
+                               uam, globals().skel_comp_active_morphs_off);
+                }
+                else
+                {
+                    log_printf("[ue3/face] Warning: Failed to hook USkeletalMeshComponent::UpdateActiveMorphs");
+                }
+            }
+
+            if (void *ufx = globals().skel_comp_update_facefx_addr; ufx && !g_update_facefx_hooked)
+            {
+                if (MH_CreateHook(ufx, reinterpret_cast<void *>(&hook_update_facefx),
+                                  reinterpret_cast<void **>(&g_orig_update_facefx)) == MH_OK &&
+                    MH_EnableHook(ufx) == MH_OK)
+                {
+                    g_update_facefx_hooked = true;
+                    log_printf("[ue3/face] Hooked USkeletalMeshComponent::UpdateFaceFX at %p", ufx);
+                }
+                else
+                {
+                    log_printf("[ue3/face] Warning: Failed to hook USkeletalMeshComponent::UpdateFaceFX");
+                }
+            }
+
             void *addr = globals().anim_tree_get_active_morphs_addr;
-            if (addr && !g_animtree_morph_hooked)
+            if (addr && !g_update_active_morphs_hooked && !g_animtree_morph_hooked)
             {
                 if (MH_CreateHook(addr, reinterpret_cast<void *>(&hook_animtree_get_active_morphs),
                                   reinterpret_cast<void **>(&g_orig_animtree_get_active_morphs)) == MH_OK &&
@@ -1215,11 +1307,24 @@ namespace dod3
         {
             g_eval.active = false;
             g_eval.face_active = false;
+            g_eval.morphs_active = false;
+            g_eval.suppress_eyelid_bones = false;
+            g_eval.stop_vanilla_blink = false;
             g_eval.eye_gaze_active = false;
             g_eval.head_active = false;
             g_eval.suppress_cloth_physics = false;
             restore_cloth_override();
             reset_head_applied_quat();
+            if (g_update_facefx_hooked && globals().skel_comp_update_facefx_addr)
+            {
+                MH_DisableHook(globals().skel_comp_update_facefx_addr);
+                g_update_facefx_hooked = false;
+            }
+            if (g_update_active_morphs_hooked && globals().skel_comp_update_active_morphs_addr)
+            {
+                MH_DisableHook(globals().skel_comp_update_active_morphs_addr);
+                g_update_active_morphs_hooked = false;
+            }
             if (g_animtree_morph_hooked && globals().anim_tree_get_active_morphs_addr)
             {
                 MH_DisableHook(globals().anim_tree_get_active_morphs_addr);
@@ -1396,6 +1501,9 @@ namespace dod3
                 g_eval.char_yaw_active = false;
                 g_eval.body_bone_count = 0;
                 g_eval.face_active = false;
+                g_eval.morphs_active = false;
+                g_eval.suppress_eyelid_bones = false;
+                g_eval.stop_vanilla_blink = false;
                 g_eval.eye_gaze_active = false;
                 g_eval.head_active = false;
                 g_eval.suppress_cloth_physics = false;
